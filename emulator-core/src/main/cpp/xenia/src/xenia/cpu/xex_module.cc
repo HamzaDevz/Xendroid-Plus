@@ -191,6 +191,46 @@ uint32_t XexModule::GetProcAddress(const std::string_view name) const {
   return 0;
 }
 
+bool XexModule::PageDigestsMatch() const {
+  // Only the XEX2 layout is checked.
+  if (xex_format_ != kFormatXex2) {
+    return true;
+  }
+  const auto* security =
+      static_cast<const xex2_security_info*>(GetSecurityInfo(xex_header()));
+  const uint32_t page_size = memory()->LookupHeap(base_address_)->page_size();
+  const uint8_t* image = memory()->TranslateVirtual<uint8_t*>(base_address_);
+  // The image was allocated by this size, which the regions mustn't run past.
+  const size_t total = image_size();
+  const char* expected = security->section_digest;
+  size_t offset = 0;
+  for (uint32_t i = 0; i < security->page_descriptor_count; ++i) {
+    const xex2_page_descriptor& entry = security->page_descriptors[i];
+    // Byteswap the bitfield manually.
+    xex2_page_descriptor descriptor;
+    descriptor.value = xe::byte_swap(entry.value);
+    const size_t length = size_t(descriptor.page_count) * page_size;
+    if (length > total - offset) {
+      return false;
+    }
+    uint8_t digest[0x14];
+    mbedtls_sha1_context context;
+    mbedtls_sha1_init(&context);
+    mbedtls_sha1_starts(&context);
+    mbedtls_sha1_update(&context, image + offset, length);
+    mbedtls_sha1_update(&context, reinterpret_cast<const uint8_t*>(&entry),
+                        sizeof(entry));
+    mbedtls_sha1_finish(&context, digest);
+    mbedtls_sha1_free(&context);
+    if (std::memcmp(digest, expected, sizeof(digest))) {
+      return false;
+    }
+    expected = entry.data_digest;
+    offset += length;
+  }
+  return true;
+}
+
 int XexModule::ApplyPatch(XexModule* module) {
   if (!is_patch()) {
     // This isn't a XEX2 patch.
@@ -347,6 +387,15 @@ int XexModule::ApplyPatch(XexModule* module) {
     return 11;
   }
 
+  // Unload releases only the allocation at the base, not the range the image
+  // grew into.
+  uint32_t grown_address = 0;
+  auto release_growth = [&]() {
+    if (grown_address) {
+      memory()->LookupHeap(grown_address)->Release(grown_address);
+    }
+  };
+
   // Check if we need to alloc new memory for the patched xex
   if (base_moved || new_image_size > original_image_size) {
     uint32_t addr_new_mem;
@@ -378,6 +427,9 @@ int XexModule::ApplyPatch(XexModule* module) {
              size_delta);
       assert_always();
       return 6;
+    }
+    if (!base_moved) {
+      grown_address = addr_new_mem;
     }
 
     // Move the image to its new base and free the old allocation.
@@ -414,6 +466,7 @@ int XexModule::ApplyPatch(XexModule* module) {
 
   if (memcmp(test_delta_key, orig_session_key, 0x10) != 0) {
     XELOGE("XEX patch image key doesn't match original XEX!");
+    release_growth();
     return 7;
   }
 
@@ -437,6 +490,7 @@ int XexModule::ApplyPatch(XexModule* module) {
       break;
     default:
       assert_always();
+      release_growth();
       return 8;
   }
 
@@ -510,6 +564,13 @@ int XexModule::ApplyPatch(XexModule* module) {
     cur_block = next_block;
   }
 
+  // A patch made for other code can apply without an error and still build an
+  // image other than the one it was made to build.
+  if (!result_code && !module->PageDigestsMatch()) {
+    XELOGE("XEX patch built an image its headers don't describe");
+    result_code = 10;
+  }
+
   if (!result_code) {
     // Decommit unused pages if new image size is smaller than original
     if (original_image_size > new_image_size) {
@@ -537,12 +598,37 @@ int XexModule::ApplyPatch(XexModule* module) {
         target_ver.major, target_ver.minor, target_ver.build, target_ver.qfe);
   } else {
     XELOGE("XEX patch application failed, error code {}", result_code);
+    release_growth();
   }
 
   if (free_input) {
     free((void*)input_buffer);
   }
   return result_code;
+}
+
+// Also tells ReadImage whether its key was the right one. CLR native images
+// (.ni.dll) don't have the usual DOS stub after MZ. The PE header that e_lfanew
+// points at is checked instead.
+bool XexModule::is_valid_executable() const {
+  assert_not_zero(base_address_);
+  if (!base_address_) {
+    return false;
+  }
+  const uint8_t* image = memory()->TranslateVirtual(base_address_);
+  auto dos_header = reinterpret_cast<const XIMAGE_DOS_HEADER*>(image);
+  if (dos_header->e_magic != XIMAGE_DOS_SIGNATURE) {
+    return false;
+  }
+  const uint32_t nt_offset = uint32_t(dos_header->e_lfanew);
+  const uint32_t size = image_size();
+  if (size < sizeof(XIMAGE_NT_HEADERS32) ||
+      nt_offset > size - sizeof(XIMAGE_NT_HEADERS32)) {
+    return false;
+  }
+  auto nt_headers =
+      reinterpret_cast<const XIMAGE_NT_HEADERS32*>(image + nt_offset);
+  return nt_headers->Signature == XIMAGE_NT_SIGNATURE;
 }
 
 int XexModule::ReadImage(const void* xex_addr, size_t xex_length,
@@ -564,7 +650,9 @@ int XexModule::ReadImage(const void* xex_addr, size_t xex_length,
     return 0;
   }
 
-  memory()->LookupHeap(base_address_)->Reset();
+  // Drop the image left by an attempt with a different key. Only release our
+  // own region: other modules may already live in this heap.
+  ReleaseImage();
 
   aes_decrypt_buffer(
       key, reinterpret_cast<const uint8_t*>(xex_security_info()->aes_key), 16,
@@ -598,20 +686,31 @@ int XexModule::ReadImage(const void* xex_addr, size_t xex_length,
   return 3;
 }
 
+bool XexModule::AllocImage(uint32_t size) {
+  image_allocated_ =
+      memory()
+          ->LookupHeap(base_address_)
+          ->AllocFixed(
+              base_address_, size, 4096,
+              xe::kMemoryAllocationReserve | xe::kMemoryAllocationCommit,
+              xe::kMemoryProtectRead | xe::kMemoryProtectWrite);
+  return image_allocated_;
+}
+
+void XexModule::ReleaseImage() {
+  if (image_allocated_) {
+    memory()->LookupHeap(base_address_)->Release(base_address_);
+    image_allocated_ = false;
+  }
+}
+
 int XexModule::ReadImageUncompressed(const void* xex_addr, size_t xex_length) {
   // Allocate in-place the XEX memory.
   const uint32_t exe_length =
       static_cast<uint32_t>(xex_length - xex_header()->header_size);
 
   uint32_t uncompressed_size = exe_length;
-  bool alloc_result =
-      memory()
-          ->LookupHeap(base_address_)
-          ->AllocFixed(
-              base_address_, uncompressed_size, 4096,
-              xe::kMemoryAllocationReserve | xe::kMemoryAllocationCommit,
-              xe::kMemoryProtectRead | xe::kMemoryProtectWrite);
-  if (!alloc_result) {
+  if (!AllocImage(uncompressed_size)) {
     XELOGE("Unable to allocate XEX memory at {:08X}-{:08X}.", base_address_,
            uncompressed_size);
     return 2;
@@ -685,11 +784,7 @@ int XexModule::ReadImageBasicCompressed(const void* xex_addr,
   }
 
   // Allocate in-place the XEX memory.
-  bool alloc_result = heap->AllocFixed(
-      base_address_, total_size, 4096,
-      xe::kMemoryAllocationReserve | xe::kMemoryAllocationCommit,
-      xe::kMemoryProtectRead | xe::kMemoryProtectWrite);
-  if (!alloc_result) {
+  if (!AllocImage(total_size)) {
     XELOGE("Unable to allocate XEX memory at {:08X}-{:08X}.", base_address_,
            uncompressed_size);
     return 1;
@@ -866,15 +961,7 @@ int XexModule::ReadImageCompressed(const void* xex_addr, size_t xex_length) {
     uint32_t uncompressed_size = image_size();
 
     // Allocate in-place the XEX memory.
-    bool alloc_result =
-        memory()
-            ->LookupHeap(base_address_)
-            ->AllocFixed(
-                base_address_, uncompressed_size, 4096,
-                xe::kMemoryAllocationReserve | xe::kMemoryAllocationCommit,
-                xe::kMemoryProtectRead | xe::kMemoryProtectWrite);
-
-    if (alloc_result) {
+    if (AllocImage(uncompressed_size)) {
       uint8_t* buffer = memory()->TranslateVirtual(base_address_);
       std::memset(buffer, 0, uncompressed_size);
 
@@ -1056,6 +1143,7 @@ bool XexModule::Load(const std::string_view name, const std::string_view path,
       result_code = ReadImage(xex_addr, xex_length, xe_xex1_retail_key);
       if (result_code) {
         XELOGE("XEX load failed with code {}", result_code);
+        ReleaseImage();
         return false;
       }
     }
@@ -1118,6 +1206,9 @@ bool XexModule::LoadContinue() {
 
   // Notify backend that we have an executable range.
   processor_->backend()->CommitExecutableRange(low_address_, high_address_);
+  if (ReadsVscr()) {
+    processor_->OnModuleReadsVscr();
+  }
 
   // Add all imports (variables/functions).
   xex2_opt_import_libraries* opt_import_libraries = nullptr;
@@ -1442,6 +1533,46 @@ bool XexModule::ContainsAddress(uint32_t address) {
   return address >= low_address_ && address < high_address_;
 }
 
+bool XexModule::ReadsVscr() const {
+  if (!loaded_ || !finished_load_ || is_patch()) {
+    return false;
+  }
+  if (!base_address_) {
+    return true;
+  }
+  auto* heap = memory()->LookupHeap(base_address_);
+  if (!heap) {
+    return true;
+  }
+  const auto* sec_header = xex_security_info();
+  if (!sec_header || !sec_header->page_descriptors) {
+    return true;
+  }
+  const uint32_t page_size = heap->page_size();
+  for (uint32_t i = 0, page = 0; i < sec_header->page_descriptor_count; ++i) {
+    xex2_page_descriptor desc;
+    desc.value = xe::byte_swap(sec_header->page_descriptors[i].value);
+    if (desc.info == XEX_SECTION_CODE) {
+      const uint32_t start = base_address_ + (page * page_size);
+      const uint32_t size = desc.page_count * page_size;
+      const uint8_t* ptr = memory()->TranslateVirtual(start);
+      if (!ptr) {
+        // Conservative: unable to scan code pages, assume VSCR may be read.
+        return true;
+      }
+      for (uint32_t off = 0; off + 4 <= size; off += 4) {
+        const uint32_t code = xe::load_and_swap<uint32_t>(ptr + off);
+        // mfvscr vD: primary opcode 4, RA=0, RB=0, XO=1540 (0x604).
+        if ((code & 0xFC1FFFFFu) == 0x10000604u) {
+          return true;
+        }
+      }
+    }
+    page += desc.page_count;
+  }
+  return false;
+}
+
 bool XexModule::GetPageSectionType(uint32_t address,
                                    xex2_section_type* out_type) const {
   if (!loaded_ || !base_address_ || address < base_address_ ||
@@ -1540,39 +1671,56 @@ void XexModule::PrecompileDiscoveredFunctions() {
   if (!cvars::enable_early_precompilation) {
     return;
   }
-  auto others = PreanalyzeCode();
-
-  for (auto&& other : others) {
-    if (other < low_address_ || other >= high_address_) {
+  const auto t0 = std::chrono::steady_clock::now();
+  auto candidates = PreanalyzeCode();
+  std::vector<uint32_t> to_compile;
+  to_compile.reserve(candidates.size());
+  for (uint32_t addr : candidates) {
+    if (addr < low_address_ || addr >= high_address_) {
       continue;
     }
-    auto sym = processor_->LookupFunction(other);
-
+    auto sym = processor_->LookupFunction(addr);
     if (!sym || sym->status() != Symbol::Status::kDefined) {
-      processor_->ResolveFunction(other);
+      to_compile.push_back(addr);
     }
+  }
+  if (!to_compile.empty()) {
+    const size_t compiled = processor_->ResolveFunctionsInParallel(to_compile);
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0)
+            .count();
+    XELOGI("Precompiled {} discovered functions in {} ms", compiled,
+           elapsed_ms);
   }
 }
 void XexModule::PrecompileKnownFunctions() {
   if (!cvars::enable_early_precompilation) {
     return;
   }
-  uint32_t start = 0;
+  const auto t0 = std::chrono::steady_clock::now();
   uint32_t end = (high_address_ - low_address_) / 4;
   auto flags = info_cache_.LookupFlags(0);
   if (!flags) {
     return;
   }
-  // maybe should pre-acquire global crit?
+  std::vector<uint32_t> to_compile;
   for (uint32_t i = 0; i < end; i++) {
     if (flags[i].was_resolved) {
       uint32_t addr = low_address_ + (i * 4);
       auto sym = processor_->LookupFunction(addr);
-
       if (!sym || sym->status() != Symbol::Status::kDefined) {
-        processor_->ResolveFunction(addr);
+        to_compile.push_back(addr);
       }
     }
+  }
+  if (!to_compile.empty()) {
+    const size_t compiled = processor_->ResolveFunctionsInParallel(to_compile);
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0)
+            .count();
+    XELOGI("Precompiled {} known functions in {} ms", compiled, elapsed_ms);
   }
 }
 

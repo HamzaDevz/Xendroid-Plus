@@ -34,6 +34,7 @@
 #include "xenia/memory.h"
 
 DECLARE_bool(debug);
+DECLARE_bool(vscr_sat_census);
 
 namespace xe {
 namespace cpu {
@@ -105,7 +106,7 @@ class Processor {
   }
 
   bool AddModule(std::unique_ptr<Module> module);
-  void RemoveModule(const std::string_view name);
+  void RemoveModule(const Module* module);
   Module* GetModule(const std::string_view name);
   std::vector<Module*> GetModules();
 
@@ -127,10 +128,39 @@ class Processor {
   CodeFaultHook code_fault_hook() const { return code_fault_hook_.load(); }
   void set_code_fault_hook(CodeFaultHook hook) { code_fault_hook_.store(hook); }
 
+  // Runs for a guest load or store at |pc| that faults on |address|, on the
+  // faulting thread with the guest context as it was at the access. Returns
+  // the address a handler continued at, or 0 if none took the fault.
+  using DataFaultHook = uint32_t (*)(ppc::PPCContext* context, uint32_t pc,
+                                     bool is_store, uint32_t address);
+  DataFaultHook data_fault_hook() const { return data_fault_hook_.load(); }
+  void set_data_fault_hook(DataFaultHook hook) { data_fault_hook_.store(hook); }
+
+  // Halts and reports a guest thread whose data fault was not handled.
+  using GuestCrashHook = void (*)(uint32_t pc, bool is_store,
+                                  uint64_t host_address);
+  GuestCrashHook guest_crash_hook() const { return guest_crash_hook_.load(); }
+  void set_guest_crash_hook(GuestCrashHook hook) {
+    guest_crash_hook_.store(hook);
+  }
+
+  // Diverts a faulting guest load/store access violation to the guest's
+  // frame-based exception handlers on the faulting thread.
+  bool HandleGuestDataFault(Exception* ex, GuestFunction* guest_function);
+
   // Lets guest code run from committed memory that no module claims.
   void EnableDynamicCode();
   bool dynamic_code_enabled() const {
     return dynamic_code_enabled_.load(std::memory_order_relaxed);
+  }
+  // VSCR[SAT] observability census: while active or if any module contains
+  // mfvscr (or dynamic code is enabled), saturating vector ops update VSCR.
+  void BeginVscrSatCensus();
+  void FinishVscrSatCensus();
+  void OnModuleReadsVscr();
+  bool vscr_sat_observable() const {
+    return !cvars::vscr_sat_census ||
+           vscr_sat_observable_.load(std::memory_order_acquire);
   }
   // Whether |module| holds the code that no module claims.
   bool IsDynamicCodeModule(const Module* module) const {
@@ -156,6 +186,15 @@ class Processor {
   // Changes whenever compiled code may have been dropped. A function resolved
   // before a change may have been dropped before it could be cached.
   uint64_t code_sweep_count() const { return code_sweep_count_.load(); }
+  void BumpCodeSweepCount() {
+    code_sweep_count_.fetch_add(1, std::memory_order_seq_cst);
+  }
+
+  // Configures per-title .jprof address collection for the active executable
+  // module, and drains newly compiled addresses into |out|.
+  void SetJitProfileFilter(const Module* module, uint32_t low_address,
+                           uint32_t high_address);
+  void DrainJitProfileAddresses(std::vector<uint32_t>& out);
 
   // The exclusive end of the swept range an address falls in, or 0 for none.
   uint32_t SweptCodeEnd(uint32_t address);
@@ -164,6 +203,11 @@ class Processor {
   Module* LookupModule(uint32_t address);
   Function* LookupFunction(Module* module, uint32_t address);
   Function* ResolveFunction(uint32_t address);
+  // Resolves the function a guest call to *address runs. With no guest code
+  // there the fetch faults and the code fault hook can continue the call
+  // elsewhere, leaving *address where it did. Null if the hook didn't.
+  Function* ResolveCallTarget(ppc::PPCContext* context, uint32_t* address);
+  size_t ResolveFunctionsInParallel(const std::vector<uint32_t>& addresses);
 
   bool Execute(ThreadState* thread_state, uint32_t address);
   bool ExecuteRaw(ThreadState* thread_state, uint32_t address);
@@ -294,6 +338,7 @@ class Processor {
                                          uint32_t current_pc);
 
   bool DemandFunction(Function* function);
+  void InvalidateCompiledFunctionsForVscr();
 
   Memory* memory_ = nullptr;
   std::unique_ptr<StackWalker> stack_walker_;
@@ -320,9 +365,12 @@ class Processor {
   // Consulted after modules_, so a loaded module always takes precedence.
   std::unique_ptr<Module> dynamic_code_module_;
   std::atomic<bool> dynamic_code_enabled_{false};
+  std::atomic<bool> vscr_sat_observable_{true};
   std::atomic<bool> keep_dynamic_context_stores_{false};
   std::atomic<SyscallHook> syscall_hook_{nullptr};
   std::atomic<CodeFaultHook> code_fault_hook_{nullptr};
+  std::atomic<DataFaultHook> data_fault_hook_{nullptr};
+  std::atomic<GuestCrashHook> guest_crash_hook_{nullptr};
 
   // Code can be written through one address and run through another, so swept
   // ranges are keyed by physical address where there is one. This bit keeps
@@ -381,6 +429,13 @@ class Processor {
   std::vector<Breakpoint*> breakpoints_;
 
   Irql irql_;
+
+  std::atomic<bool> jprof_filter_active_{false};
+  std::mutex jprof_mutex_;
+  const Module* jprof_module_ = nullptr;
+  uint32_t jprof_low_addr_ = 0;
+  uint32_t jprof_high_addr_ = 0;
+  std::vector<uint32_t> jprof_pending_addresses_;
 };
 
 }  // namespace cpu

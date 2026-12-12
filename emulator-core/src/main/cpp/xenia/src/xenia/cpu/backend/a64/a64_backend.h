@@ -12,11 +12,16 @@
 
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
+#include <filesystem>
 #include <memory>
+#include <mutex>
+#include <unordered_set>
 #include <vector>
 
 #include "xenia/base/bit_map.h"
 #include "xenia/base/cvar.h"
+#include "xenia/base/memory.h"
 #include "xenia/base/mutex.h"
 #include "xenia/cpu/backend/backend.h"
 
@@ -32,8 +37,17 @@ namespace a64 {
 class A64CodeCache;
 
 typedef void* (*HostToGuestThunk)(void* target, void* arg0, void* arg1);
+typedef void (*HostToGuestResumeThunk)(void* context, const void* saved_stack,
+                                       size_t saved_stack_size,
+                                       uint32_t g2h_kind,
+                                       uint64_t old_host_to_guest_sp);
 typedef void* (*GuestToHostThunk)(void* target, void* arg0, void* arg1);
 typedef void (*ResolveFunctionThunk)();
+// Host entry to a stwcx. helper, returns 1 if the store landed. The value is
+// guest endian.
+typedef uint32_t (*ReservedStoreThunk)(uint32_t guest_address,
+                                       ppc::PPCContext* context, uint64_t value,
+                                       void* host_address);
 
 // Place guest trampolines in an address range that the HV normally occupies.
 static constexpr uint32_t GUEST_TRAMPOLINE_BASE = 0x80000000;
@@ -46,7 +60,9 @@ static constexpr uint32_t MAX_GUEST_TRAMPOLINES =
 static constexpr uint32_t A64_RESERVE_GRANULE_SHIFT = 7;
 // A generation counter per granule, hashed. stwcx. bumps its granule to kill
 // other threads' reservations. Colliding granules only cost a spurious failure.
-static constexpr uint32_t A64_RESERVE_NUM_ENTRIES = 1u << 20;
+static constexpr uint32_t A64_RESERVE_ENTRY_BITS = 20;
+static constexpr uint32_t A64_RESERVE_NUM_ENTRIES =
+    1u << A64_RESERVE_ENTRY_BITS;
 static constexpr uint32_t A64_RESERVE_ENTRY_MASK = A64_RESERVE_NUM_ENTRIES - 1;
 
 struct ReserveHelper {
@@ -65,6 +81,11 @@ struct A64BackendStackpoint {
   // Guest lr at the prolog, which a dynamic code return matches against.
   unsigned guest_return_address_;
 };
+static_assert(sizeof(A64BackendStackpoint) == 16);
+static_assert(offsetof(A64BackendStackpoint, host_stack_) == 0);
+
+// The guest return address host code enters guest code with.
+constexpr uint32_t kHostReturnAddress = 0xBCBCBCBC;
 
 // Which lookups take a dynamic call cache entry.
 enum A64DynamicCallCacheKind : uint32_t {
@@ -72,18 +93,31 @@ enum A64DynamicCallCacheKind : uint32_t {
   // Cached by a direct call, which skips the return site checks a branch to
   // the same address needs.
   kA64DynamicCallDirectOnly = 1,
+  // The address follows a call. A branch returns into a live frame that
+  // returns there, and takes the function entered at the address only when
+  // there is none and MayResolveLongjmp rules out a longjmp.
+  kA64DynamicCallReturnSite = 2,
 };
 // A resolved guest address that has no indirection slot.
 struct A64DynamicCallCacheEntry {
   uint32_t guest_address;
   uint32_t kind;
+  // The function entered at the address. 0 for a return site no function was
+  // resolved at yet.
   uint64_t host_address;
+  // For a return site, the code the address continues at in the function
+  // that called from it, once FindLiveReturn has matched the two, else 0.
+  // Code is never freed, so a frame whose host return address is this one
+  // returns to the guest address with no further lookup.
+  uint64_t return_host_address;
 };
-constexpr uint32_t kA64DynamicCallCacheSize = 4096;
-// EmitDynamicCallLookup indexes and loads these itself.
-static_assert(sizeof(A64DynamicCallCacheEntry) == 16);
+constexpr uint32_t kA64DynamicCallCacheSize = 16384;
+// EmitDynamicCallLookup and the dynamic return site helper index and load
+// these themselves.
+static_assert(sizeof(A64DynamicCallCacheEntry) == 24);
 static_assert(offsetof(A64DynamicCallCacheEntry, kind) == 4);
 static_assert(offsetof(A64DynamicCallCacheEntry, host_address) == 8);
+static_assert(offsetof(A64DynamicCallCacheEntry, return_host_address) == 16);
 static_assert((kA64DynamicCallCacheSize & (kA64DynamicCallCacheSize - 1)) == 0);
 
 uint32_t FindStackpointSyncDepth(const A64BackendStackpoint* stackpoints,
@@ -134,11 +168,34 @@ struct A64BackendContext {
   // one ldr from here instead of building the address as an immediate.
   uint64_t guest_to_host_thunk_address;
   uint64_t guest_to_host_thunk_no_vec_address;
+  // Answers a branch to a cached return site without a host call. Null unless
+  // --a64_enable_host_guest_stack_synchronization.
+  uint64_t dynamic_return_site_helper_address;
+  uint64_t try_acquire_reservation_helper_address;
+  uint64_t reserved_store_32_helper_address;
+  uint64_t reserved_store_64_helper_address;
+  // Shared VMX vexptefp/vlogefp leaf helpers (called via blr x17 in Vmx mode
+  // without GuestToHostThunk; avoids per-call-site polynomial bloat).
+  uint64_t vmx_pow2_helper_address;
+  uint64_t vmx_log2_helper_address;
   // The encoded indirection table (A64CodeCache), the same way: its bias,
   // the code cache base and the external side table.
   uint64_t indirection_table_base_bias;
   uint64_t code_cache_execute_base;
   uint64_t external_indirection_table_base;
+  // Set by a dynamic call resolve that continues inside a function rather than
+  // at its entry. Emitted code clears it before a lookup and reads it after.
+  unsigned int dynamic_target_in_body;
+  // The stackpoint depth, host stack pointer and return address of the frame
+  // host code entered, which the return to host helper restores.
+  unsigned int host_return_stackpoint_depth;
+  uint64_t host_return_stack;
+  uint64_t host_return_address;
+  // Pure-JIT stack span boundaries for cooperative fiber XSAV capture/restore.
+  uint64_t host_to_guest_sp;
+  uint64_t guest_to_host_sp;
+  uint32_t guest_to_host_kind;
+  uint32_t host_to_guest_nest_depth;
 };
 // Lives in the bytes that cpu/thread_state.cc allocates before each
 // PPCContext.
@@ -148,6 +205,31 @@ static_assert(sizeof(A64BackendContext) <= kBackendContextReserve);
 constexpr unsigned int DEFAULT_FPU_FPCR = 0;
 // Default FPCR for VMX mode (flush to zero, preserve NaN payloads).
 constexpr unsigned int DEFAULT_VMX_FPCR = (1 << 24);  // FZ
+// PPC rounding control (RN in bits 0-1, NI in bit 2) to FPCR, shared by the
+// backend and SET_ROUNDING_MODE (edge c5b3c02e9). RMode is bits 23:22: PPC
+// RN 0 (nearest) -> 00, 1 (toward zero) -> 11, 2 (+inf) -> 01, 3 (-inf) ->
+// 10. NI maps to FZ (bit 24).
+inline constexpr uint32_t kGuestFpcrTable[8] = {
+    (0b00 << 22),              // PPC 0: nearest, IEEE
+    (0b11 << 22),              // PPC 1: toward zero, IEEE
+    (0b01 << 22),              // PPC 2: toward +inf, IEEE
+    (0b10 << 22),              // PPC 3: toward -inf, IEEE
+    (0b00 << 22) | (1 << 24),  // PPC 4: nearest, flush-to-zero
+    (0b11 << 22) | (1 << 24),  // PPC 5: toward zero, flush-to-zero
+    (0b01 << 22) | (1 << 24),  // PPC 6: toward +inf, flush-to-zero
+    (0b10 << 22) | (1 << 24),  // PPC 7: toward -inf, flush-to-zero
+};
+// The NaN fixups rely on FPCR.DN (bit 25) and FPCR.AH (bit 1) being clear in
+// every FPCR the guest runs with. SET_NJM only toggles FZ.
+static_assert([] {
+  constexpr uint32_t kNaNControl = (1u << 25) | (1u << 1);
+  for (uint32_t fpcr : kGuestFpcrTable) {
+    if (fpcr & kNaNControl) {
+      return false;
+    }
+  }
+  return !(DEFAULT_FPU_FPCR & kNaNControl) && !(DEFAULT_VMX_FPCR & kNaNControl);
+}());
 
 class A64Backend : public Backend {
  public:
@@ -157,11 +239,18 @@ class A64Backend : public Backend {
   ~A64Backend() override;
 
   A64CodeCache* code_cache() const { return code_cache_.get(); }
+  void* return_to_host_helper() const { return return_to_host_helper_; }
+  void* dynamic_return_site_helper() const {
+    return dynamic_return_site_helper_;
+  }
   uintptr_t emitter_data() const { return emitter_data_; }
 
   std::string name() const override { return "a64"; }
 
   HostToGuestThunk host_to_guest_thunk() const { return host_to_guest_thunk_; }
+  HostToGuestResumeThunk host_to_guest_resume_thunk() const {
+    return host_to_guest_resume_thunk_;
+  }
   GuestToHostThunk guest_to_host_thunk() const { return guest_to_host_thunk_; }
   // Without the q4-q31 save, for CallExtern where no float or vector value is
   // live across the call.
@@ -171,12 +260,24 @@ class A64Backend : public Backend {
   ResolveFunctionThunk resolve_function_thunk() const {
     return resolve_function_thunk_;
   }
+  void* patch_direct_call_thunk() const { return patch_direct_call_thunk_; }
+  void* patch_indirect_call_pic_thunk() const {
+    return patch_indirect_call_pic_thunk_;
+  }
+  void* reemit_without_stack_skew_thunk() const {
+    return reemit_without_stack_skew_thunk_;
+  }
+  bool IsStackSkewSkipForbidden(uint32_t guest_address) const;
+  void MarkForbidStackSkewSkip(uint32_t guest_address);
+  std::mutex& stack_skew_reemit_mutex() { return stack_skew_reemit_mutex_; }
   void* synchronize_guest_and_host_stack_helper() const {
     return synchronize_guest_and_host_stack_helper_;
   }
   void* vrsqrtefp_scalar_helper() const { return vrsqrtefp_scalar_helper_; }
   void* vrsqrtefp_vector_helper() const { return vrsqrtefp_vector_helper_; }
   void* frsqrte_helper() const { return frsqrte_helper_; }
+  void* vmx_pow2_helper() const { return vmx_pow2_helper_; }
+  void* vmx_log2_helper() const { return vmx_log2_helper_; }
 
   bool Initialize(Processor* processor) override;
 
@@ -196,7 +297,22 @@ class A64Backend : public Backend {
   void InitializeBackendContext(void* ctx) override;
   void DeinitializeBackendContext(void* ctx) override;
   void PrepareForReentry(void* ctx) override;
+  bool Save(ByteStream* stream) override;
+  bool Restore(ByteStream* stream) override;
+  bool SaveThreadContext(ByteStream* stream, void* ctx) override;
+  bool RestoreThreadContext(ByteStream* stream, void* ctx) override;
+  uint32_t HostToGuestNestDepth(void* ctx) const override;
+  bool CapturePureJitStack(
+      void* ctx, std::vector<uint8_t>& out_stack, uint32_t& out_g2h_kind,
+      uint64_t& out_old_h2g_sp,
+      std::vector<uint8_t>* out_reloc_blob = nullptr) const override;
+  bool RelocatePureJitStack(std::vector<uint8_t>& jit_stack, uint32_t g2h_kind,
+                            const std::vector<uint8_t>& reloc_blob) override;
+  void ResumePureJitStack(void* ctx, const void* saved_stack,
+                          size_t saved_stack_size, uint32_t g2h_kind,
+                          uint64_t old_h2g_sp) override;
   void InvalidateDynamicCalls(uint32_t start, uint32_t end) override;
+  void OnPostMemoryRestore(bool dynamic_code_enabled) override;
   static A64BackendStackpoint* AllocStackpoints();
   void* CreateStackpointState() override;
   void DestroyStackpointState(void* state) override;
@@ -206,6 +322,8 @@ class A64Backend : public Backend {
     return reinterpret_cast<A64BackendContext*>(
         reinterpret_cast<intptr_t>(ctx) - sizeof(A64BackendContext));
   }
+  // lwarx found the granule claimed, refreshes the generation it took.
+  static uint64_t AwaitReservation(void* raw_context, uint64_t guest_address);
 
   uint32_t CreateGuestTrampoline(GuestTrampolineProc proc, void* userdata1,
                                  void* userdata2, bool long_term) override;
@@ -233,8 +351,11 @@ class A64Backend : public Backend {
   void RecordMMIOExceptionForGuestInstruction(void* host_address);
 
  private:
+  void ClearAllDynamicCallCaches();
   static bool ExceptionCallbackThunk(Exception* ex, void* data);
   bool ExceptionCallback(Exception* ex);
+  static uint64_t ReleaseFaultingReservedStore(void* data, Exception* ex);
+  static bool IsReservedStoreFaultPc(void* data, uint64_t pc);
 
   uintptr_t capstone_handle_ = 0;
 
@@ -247,13 +368,25 @@ class A64Backend : public Backend {
   uintptr_t emitter_data_ = 0;
 
   HostToGuestThunk host_to_guest_thunk_ = nullptr;
+  void* host_to_guest_post_blr_ = nullptr;
+  HostToGuestResumeThunk host_to_guest_resume_thunk_ = nullptr;
   GuestToHostThunk guest_to_host_thunk_ = nullptr;
   GuestToHostThunk guest_to_host_thunk_no_vec_ = nullptr;
   ResolveFunctionThunk resolve_function_thunk_ = nullptr;
+  void* patch_direct_call_thunk_ = nullptr;
+  void* patch_indirect_call_pic_thunk_ = nullptr;
+  void* reemit_without_stack_skew_thunk_ = nullptr;
   void* synchronize_guest_and_host_stack_helper_ = nullptr;
+  void* return_to_host_helper_ = nullptr;
+  void* dynamic_return_site_helper_ = nullptr;
   void* vrsqrtefp_scalar_helper_ = nullptr;
   void* vrsqrtefp_vector_helper_ = nullptr;
   void* frsqrte_helper_ = nullptr;
+  void* vmx_pow2_helper_ = nullptr;
+  void* vmx_log2_helper_ = nullptr;
+  ReservedStoreThunk reserved_store_32_thunk_ = nullptr;
+  ReservedStoreThunk reserved_store_64_thunk_ = nullptr;
+  ReservedStoreFaultSite reserved_store_fault_sites_[2] = {};
 
  public:
   void* try_acquire_reservation_helper_ = nullptr;
@@ -263,8 +396,16 @@ class A64Backend : public Backend {
  private:
   alignas(64) ReserveHelper reserve_helper_;
   BitMap guest_trampoline_address_bitmap_;
-  uint8_t* guest_trampoline_memory_ = nullptr;
+  xe::memory::FileMappingHandle guest_trampoline_mapping_ =
+      xe::memory::kFileMappingHandleInvalid;
+  std::filesystem::path guest_trampoline_mapping_name_;
+  size_t guest_trampoline_mapping_size_ = 0;
+  uint8_t* guest_trampoline_execute_memory_ = nullptr;
+  uint8_t* guest_trampoline_write_memory_ = nullptr;
   bool guest_trampolines_sub4gb_ = false;
+  mutable std::mutex stack_skew_forbid_mutex_;
+  std::unordered_set<uint32_t> forbid_stack_skew_skip_addresses_;
+  std::mutex stack_skew_reemit_mutex_;
 };
 
 }  // namespace a64

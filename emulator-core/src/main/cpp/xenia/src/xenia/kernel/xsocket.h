@@ -13,6 +13,7 @@
 // Asio must be included before Windows headers to avoid macro conflicts
 #include <asio.hpp>
 
+#include <array>
 #include <atomic>
 #include <cstring>
 #include <functional>
@@ -163,7 +164,13 @@ class XSocket : public XObject {
   bool QueuePacket(uint32_t src_ip, uint16_t src_port, const uint8_t* buf,
                    size_t len);
 
+  bool Save(ByteStream* stream) override;
+  bool PostRestore() override;
+  static object_ref<XSocket> Restore(KernelState* kernel_state,
+                                     ByteStream* stream);
+
  private:
+  XSocket();
   // Private constructor for accepted sockets
   XSocket(KernelState* kernel_state, asio::ip::tcp::socket socket);
 
@@ -181,6 +188,11 @@ class XSocket : public XObject {
   // Reads the local or remote address into xenia's own layout. Some hosts lay
   // sockaddr_in out differently.
   X_STATUS QueryName(bool peer, N_XSOCKADDR_IN* name);
+  // System link: a broadcast this socket sends, and whether a datagram from
+  // sender is one of them come back (a console never hears its own).
+  void NoteBroadcast(const uint8_t* buf, size_t len);
+  bool IsOwnBroadcast(const asio::ip::udp::endpoint& sender,
+                      const uint8_t* buf, size_t len);
 
   // Socket storage - either TCP or UDP
   std::optional<asio::ip::tcp::socket> tcp_socket_;
@@ -196,8 +208,12 @@ class XSocket : public XObject {
 
   bool bound_ = false;  // Explicitly bound to an IP address?
   uint16_t bound_port_ = 0;
-
-  bool broadcast_socket_ = false;
+  // Bound below 1024, so the host port is the title's + 10000 (Bind).
+  bool port_shifted_ = false;
+  // The last broadcasts sent, hashed (NoteBroadcast).
+  std::mutex broadcasts_mutex_;
+  std::array<uint64_t, 8> broadcasts_sent_ = {};
+  uint32_t broadcasts_next_ = 0;
 
   // The guest's own FIONBIO/WSAEventSelect choice, tracked separately from the
   // socket's live flag because RunCooperatively toggles that one itself.
@@ -219,7 +235,13 @@ class XSocket : public XObject {
   std::mutex select_mutex_;
   object_ref<XEvent> selected_event_;
   uint32_t selected_event_flags_ = 0;
+  uint32_t pending_selected_event_handle_ = 0;
+  uint32_t pending_selected_event_flags_ = 0;
 };
+
+// Waits for the socket I/O thread to run the handlers queued so far, such as
+// those of the waits that closing sockets cancelled.
+void DrainSocketIo();
 
 }  // namespace kernel
 }  // namespace xe

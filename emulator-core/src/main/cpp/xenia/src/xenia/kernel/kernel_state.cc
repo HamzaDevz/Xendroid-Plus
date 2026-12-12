@@ -7,19 +7,25 @@
  ******************************************************************************
  */
 
+#include <algorithm>
+#include <atomic>
 #include <ranges>
+#include <unordered_set>
 
 #include "xenia/kernel/kernel_state.h"
 
 #include <mutex>
 
 #include "xenia/base/byte_stream.h"
+#include "xenia/base/clock.h"
 #include "xenia/base/logging.h"
+#include "xenia/base/threading_timer_queue.h"
 #include "xenia/emulator.h"
 #include "xenia/hid/input_system.h"
 #include "xenia/kernel/guest_scheduler.h"
 #include "xenia/kernel/user_module.h"
 #include "xenia/kernel/util/shim_utils.h"
+#include "xenia/kernel/xam/xam_module.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_memory.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_module.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_ob.h"
@@ -28,6 +34,7 @@
 #include "xenia/kernel/xmodule.h"
 #include "xenia/kernel/xnotifylistener.h"
 #include "xenia/kernel/xobject.h"
+#include "xenia/kernel/xsocket.h"
 #include "xenia/kernel/xthread.h"
 #include "xenia/ui/host_message_box.h"
 #include "xenia/ui/host_text_input.h"
@@ -98,10 +105,38 @@ KernelState::~KernelState() {
   guest_scheduler_->Shutdown();
   // Guest code may have re-armed one since.
   XTimer::CancelAll();
+  for (auto& dpcs : processor_dpcs_) {
+    dpcs.thread.reset();
+    dpcs.event.reset();
+  }
+
+  // Stop System Link before modules and the object table are torn down under
+  // the global critical region.
+  if (auto xam = GetKernelModule<xam::XamModule>("xam.xex")) {
+    xam->ShutdownSystemLink();
+  }
 
   executable_module_.reset();
+  pending_process_attaches_.clear();
   user_modules_.clear();
   kernel_modules_.clear();
+
+  // A reclaimed fiber or a pending wait can keep a socket past the table reset
+  // so its host socket closes here.
+  for (auto& socket : object_table_.GetObjectsByType<XSocket>()) {
+    socket->Close();
+  }
+  // The event waits that closing cancelled hold their socket and event until
+  // their handlers run, which must not be after the table reset.
+  DrainSocketIo();
+
+  // The table reset would take the pooled I/O events' handles otherwise.
+  for (auto& event : idle_io_events_) {
+    if (!event->handles().empty()) {
+      event->ReleaseHandle();
+    }
+  }
+  idle_io_events_.clear();
 
   // Delete all objects.
   object_table_.Reset();
@@ -112,13 +147,89 @@ KernelState::~KernelState() {
   shared_kernel_state_ = nullptr;
 }
 
+namespace {
+// What the I/O manager waits with for a title's synchronous request.
+constexpr uint32_t kWaitReasonExecutive = 0;
+constexpr uint32_t kUserMode = 1;
+}  // namespace
+
+void KernelState::RunBlockingIo(const std::function<void()>& fn,
+                                GuestScheduler::BlockingCallClass call_class,
+                                bool alertable) {
+  if (!GuestScheduler::CurrentThreadOffloadsBlockingCalls()) {
+    fn();
+    return;
+  }
+  auto event = AcquireIoEvent();
+  const uint64_t parked_at = Clock::host_tick_count_raw();
+  // The worker writes into this frame so only |done| ends the wait, even on a
+  // terminate.
+  std::atomic<bool> done{false};
+  guest_scheduler_->PostHostCall(
+      [&fn, &done, signal = retain_object(event.get())]() {
+        fn();
+        done.store(true, std::memory_order_release);
+        signal->Set(kIoDiskIncrement, false);
+      },
+      call_class);
+  XThread* fiber_thread = XThread::GetCurrentFiberThread();
+  XThread::ScopedUncheckpointableYield unckpt(fiber_thread);
+  XThread::ScopedHostCpuPin cpu_pin(fiber_thread);
+  uint32_t wait_alertable = alertable ? 1 : 0;
+  while (!done.load(std::memory_order_acquire)) {
+    X_STATUS status = event->Wait(kWaitReasonExecutive, kUserMode,
+                                  wait_alertable, nullptr, false);
+    if (status == X_STATUS_USER_APC) {
+      // An alert cannot cancel the host request. The APCs run at the next
+      // alertable wait, after the caller writes its status block.
+      wait_alertable = 0;
+    } else if (status != X_STATUS_SUCCESS) {
+      // A failed poll does not wait so park until the next re-poll instead of
+      // spinning.
+      XELOGW("KernelState: blocking I/O wait returned {:08X}", status);
+      guest_scheduler_->BlockCurrentThread(0, 0, false, false);
+    }
+  }
+  guest_scheduler_->NoteBlockingIoPark(Clock::host_tick_count_raw() -
+                                       parked_at);
+  ReleaseIoEvent(std::move(event));
+}
+
+object_ref<XEvent> KernelState::AcquireIoEvent() {
+  {
+    std::lock_guard<std::mutex> lock(io_event_lock_);
+    if (!idle_io_events_.empty()) {
+      auto event = std::move(idle_io_events_.back());
+      idle_io_events_.pop_back();
+      return event;
+    }
+  }
+  auto event = object_ref<XEvent>(new XEvent(this, true));
+  event->set_internal_kernel_object(true);
+  event->Initialize(false, false);
+  // One signal per request would crowd the guest signals out of the ring.
+  event->set_signal_ring_quiet(true);
+  return event;
+}
+
+void KernelState::ReleaseIoEvent(object_ref<XEvent> event) {
+  // The completion can land after |done|, leaving it armed for the next user.
+  event->Reset();
+  std::lock_guard<std::mutex> lock(io_event_lock_);
+  idle_io_events_.push_back(std::move(event));
+}
+
 void KernelState::ShutdownDispatchThread() {
   if (dispatch_thread_running_) {
     // The wait below is infinite and dispatch_cond_ cannot wake a thread parked
     // in a text request, so release those first.
     xe::ui::CancelHostMessageBox();
     xe::ui::CancelHostTextInput();
-    dispatch_thread_running_ = false;
+    {
+      std::lock_guard lock(dispatch_mutex_);
+      dispatch_paused_ = false;
+      dispatch_thread_running_ = false;
+    }
     dispatch_cond_.notify_all();
     dispatch_thread_->Wait(0, 0, 0, nullptr);
   }
@@ -427,6 +538,22 @@ object_ref<XModule> KernelState::GetModule(const std::string_view name,
   return nullptr;
 }
 
+object_ref<UserModule> KernelState::GetUserModuleForAddress(uint32_t address) {
+  auto global_lock = global_critical_region_.Acquire();
+  for (auto& user_module : user_modules_) {
+    if (user_module->module_format() != UserModule::kModuleFormatXex) {
+      continue;
+    }
+    auto xex_module = user_module->xex_module();
+    uint32_t base_address = xex_module->base_address();
+    if (address >= base_address &&
+        address - base_address < xex_module->xex_security_info()->image_size) {
+      return retain_object(user_module.get());
+    }
+  }
+  return nullptr;
+}
+
 object_ref<XThread> KernelState::LaunchModule(object_ref<UserModule> module) {
   if (!module->is_executable()) {
     return nullptr;
@@ -554,21 +681,27 @@ void KernelState::SetExecutableModule(object_ref<UserModule> module) {
           // As we run guest callbacks the debugger must be able to suspend us.
           dispatch_thread_->set_can_debugger_suspend(true);
 
-          auto global_lock = global_critical_region_.AcquireDeferred();
-          while (dispatch_thread_running_) {
-            global_lock.lock();
-            if (dispatch_queue_.empty()) {
-              dispatch_cond_.wait(global_lock);
+          while (true) {
+            std::function<void()> fn;
+            {
+              std::unique_lock lock(dispatch_mutex_);
+              dispatch_cond_.wait(lock, [this]() {
+                return (!dispatch_paused_ && !dispatch_queue_.empty()) ||
+                       !dispatch_thread_running_;
+              });
               if (!dispatch_thread_running_) {
-                global_lock.unlock();
                 break;
               }
+              fn = std::move(dispatch_queue_.front());
+              dispatch_queue_.pop_front();
+              dispatch_busy_ = true;
             }
-            auto fn = std::move(dispatch_queue_.front());
-            dispatch_queue_.pop_front();
-            global_lock.unlock();
-
             fn();
+            {
+              std::lock_guard lock(dispatch_mutex_);
+              dispatch_busy_ = false;
+            }
+            dispatch_idle_cv_.notify_all();
           }
           return 0;
         },
@@ -667,8 +800,13 @@ object_ref<UserModule> KernelState::LoadUserModuleFromMemory(
 X_RESULT KernelState::FinishLoadingUserModule(
     const object_ref<UserModule> module, bool call_entry) {
   // TODO(Gliniak): Apply custom patches here
+  XThread* loader = XThread::GetCurrentThread();
   X_RESULT result = module->LoadContinue();
   if (XFAILED(result)) {
+    // Its imports may have loaded.
+    if (call_entry && loader) {
+      AttachPendingModules(loader, loader->thread_id());
+    }
     return result;
   }
   module->Dump();
@@ -679,22 +817,45 @@ X_RESULT KernelState::FinishLoadingUserModule(
     module->xex_module()->Precompile();
   }
 
-  if (module->is_dll_module() && module->entry_point() && call_entry) {
+  if (module->is_dll_module() && module->entry_point() &&
+      !module->is_attached()) {
+    auto global_lock = global_critical_region_.Acquire();
+    pending_process_attaches_.push_back(
+        {object_ref<UserModule>(module), loader ? loader->thread_id() : 0});
+  }
+  if (call_entry && loader) {
+    AttachPendingModules(loader, loader->thread_id());
+  }
+  return result;
+}
+
+void KernelState::AttachPendingModules(XThread* thread,
+                                       uint32_t loader_thread_id) {
+  auto global_lock = global_critical_region_.Acquire();
+  while (true) {
+    auto it = std::ranges::find(pending_process_attaches_, loader_thread_id,
+                                &PendingProcessAttach::loader_thread_id);
+    if (it == pending_process_attaches_.end()) {
+      return;
+    }
+    object_ref<UserModule> module = std::move(it->module);
+    pending_process_attaches_.erase(it);
+    global_lock.unlock();
+
     // Call DllMain(DLL_PROCESS_ATTACH):
     // https://msdn.microsoft.com/en-us/library/windows/desktop/ms682583%28v=vs.85%29.aspx
     uint64_t args[] = {
-        module->handle(),
+        module->hmodule_ptr(),
         1,  // DLL_PROCESS_ATTACH
         0,  // 0 because always dynamic
     };
-
-    module->is_attached_ = true;
-
-    auto thread_state = XThread::GetCurrentThread()->thread_state();
-    processor()->Execute(thread_state, module->entry_point(), args,
+    processor()->Execute(thread->thread_state(), module->entry_point(), args,
                          xe::countof(args));
+
+    global_lock.lock();
+    // Threads that start while DllMain runs skip the module.
+    module->is_attached_ = true;
   }
-  return result;
 }
 
 X_RESULT KernelState::ApplyTitleUpdate(
@@ -704,13 +865,45 @@ X_RESULT KernelState::ApplyTitleUpdate(
     return X_STATUS_SUCCESS;
   }
 
-  auto patch_module = LoadTitleUpdate(&title_updates.front(), title_module);
+  // A module loaded after the executable takes the update it took, if any.
+  if (GetExecutableModule() && !content_manager()->IsRootTaken("UPDATE")) {
+    return X_STATUS_SUCCESS;
+  }
+
+  const xam::XCONTENT_AGGREGATE_DATA* selected_update = &title_updates.front();
+  // A module loaded later, such as a DLL, finds UPDATE mounted with the
+  // update chosen for the executable. Probing closes UPDATE after each
+  // candidate, which would take it from under the files the title has open.
+  if (title_updates.size() > 1 && !content_manager()->IsRootTaken("UPDATE")) {
+    selected_update = SelectTitleUpdate(title_updates, title_module);
+  }
+
+  auto patch_module = LoadTitleUpdate(selected_update, title_module);
   if (!patch_module) {
     return X_STATUS_SUCCESS;
   }
 
+  auto recover_launch_module = [&]() -> X_RESULT {
+    // At launch (!GetExecutableModule()), recover the main executable in-place
+    // without the update so PrepareLaunch continues with the clean base XEX.
+    if (GetExecutableModule()) {
+      return X_STATUS_UNSUCCESSFUL;
+    }
+    const std::string original_path = title_module->path();
+    XELOGE("Failed to apply title update, starting {} without it",
+           original_path);
+    title_module->Unload();
+    content_manager()->CloseContent("UPDATE");
+    const X_STATUS reload_status = title_module->LoadFromFile(original_path);
+    if (XFAILED(reload_status)) {
+      return reload_status;
+    }
+    return X_STATUS_SUCCESS;
+  };
+
   if (!patch_module->xex_module()->is_patch()) {
-    return X_STATUS_UNSUCCESSFUL;
+    content_manager()->CloseContent("UPDATE");
+    return GetExecutableModule() ? X_STATUS_UNSUCCESSFUL : X_STATUS_SUCCESS;
   }
 
   if (!IsPatchSignatureProper(title_module, patch_module)) {
@@ -718,6 +911,7 @@ X_RESULT KernelState::ApplyTitleUpdate(
       XELOGW(
           "Skipping incompatible title update for {} due to signature mismatch",
           title_module->name());
+      content_manager()->CloseContent("UPDATE");
       return X_STATUS_SUCCESS;
     }
 
@@ -734,7 +928,11 @@ X_RESULT KernelState::ApplyTitleUpdate(
     }
   }
 
-  return ApplyTitleUpdate(title_module, patch_module);
+  const X_RESULT patch_status = ApplyTitleUpdate(title_module, patch_module);
+  if (XFAILED(patch_status)) {
+    return recover_launch_module();
+  }
+  return patch_status;
 }
 
 std::vector<xam::XCONTENT_AGGREGATE_DATA> KernelState::FindTitleUpdate(
@@ -745,6 +943,85 @@ std::vector<xam::XCONTENT_AGGREGATE_DATA> KernelState::FindTitleUpdate(
 
   return xam_state_->content_manager()->ListContent(
       1, 0, title_id, xe::XContentType::kInstaller);
+}
+
+const xam::XCONTENT_AGGREGATE_DATA* KernelState::SelectTitleUpdate(
+    const std::vector<xam::XCONTENT_AGGREGATE_DATA>& title_updates,
+    const object_ref<UserModule> title_module) {
+  // Same policy as xenia-canary PR 1201 ("Always select most compatible and
+  // newest TU"): keep the updates built for the running executable and take
+  // the highest version. Canary matches the media id from the package
+  // container header; here the patch XEX's delta patch descriptor is used,
+  // which every title update carries whether it is a container or an
+  // extracted package. Its source digest is the hash of the base XEX signature
+  // (the same check IsPatchSignatureProper applies afterwards) and its target
+  // version is the update's version. Each candidate is mounted and loaded in
+  // turn, and the UPDATE content released again so the caller can mount the
+  // winner.
+  uint8_t title_digest[0x14];
+  mbedtls_sha1(
+      reinterpret_cast<const uint8_t*>(
+          title_module->xex_module()->xex_security_info()->rsa_signature),
+      0x100, title_digest);
+
+  const xam::XCONTENT_AGGREGATE_DATA* best_update = nullptr;
+  bool best_compatible = false;
+  uint32_t best_version = 0;
+  size_t probed = 0;
+  for (const auto& entry : title_updates) {
+    auto candidate = LoadTitleUpdate(&entry, title_module);
+    content_manager()->CloseContent("UPDATE");
+    if (!candidate || !candidate->xex_module()->is_patch()) {
+      XELOGW("Title update '{}' could not be loaded, skipping it",
+             entry.file_name());
+      continue;
+    }
+    xex2_opt_delta_patch_descriptor* descriptor = nullptr;
+    candidate->xex_module()->GetOptHeader(XEX_HEADER_DELTA_PATCH_DESCRIPTOR,
+                                          &descriptor);
+    if (!descriptor) {
+      XELOGW("Title update '{}' has no delta patch descriptor, skipping it",
+             entry.file_name());
+      continue;
+    }
+    ++probed;
+    const bool compatible =
+        memcmp(descriptor->digest_source, title_digest, 0x14) == 0;
+    const xex2_version version = descriptor->target_version();
+    XELOGI("Title update '{}': version {}.{}.{}.{}, {} for this executable",
+           entry.file_name(), +version.major, +version.minor, +version.build,
+           +version.qfe, compatible ? "built" : "not built");
+    if (!compatible && !cvars::allow_incompatible_title_update) {
+      continue;
+    }
+    // A compatible update beats an incompatible one; otherwise the newer wins.
+    const bool better = !best_update || (compatible && !best_compatible) ||
+                        (compatible == best_compatible &&
+                         descriptor->target_version_value > best_version);
+    if (better) {
+      best_update = &entry;
+      best_compatible = compatible;
+      best_version = descriptor->target_version_value;
+    }
+  }
+
+  // Only without allow_incompatible_title_update can an update that loaded
+  // be left out.
+  if (!best_update) {
+    if (probed) {
+      XELOGW(
+          "None of the {} title updates was built for this executable, trying "
+          "the first one",
+          title_updates.size());
+    } else {
+      XELOGW("None of the {} title updates could be loaded, trying the first "
+             "one",
+             title_updates.size());
+    }
+    return &title_updates.front();
+  }
+  XELOGI("Selected title update '{}'", best_update->file_name());
+  return best_update;
 }
 
 const object_ref<UserModule> KernelState::LoadTitleUpdate(
@@ -789,6 +1066,8 @@ const object_ref<UserModule> KernelState::LoadTitleUpdate(
   auto patch_module = object_ref<UserModule>(new UserModule(this));
 
   X_RESULT result = patch_module->LoadFromFile(patch_path);
+  // Nothing looks the patch up by handle so the last reference frees it.
+  patch_module->ReleaseHandle();
   if (result != X_STATUS_SUCCESS) {
     XELOGE("Failed to load XEX patch, code: {}", result);
     return nullptr;
@@ -857,7 +1136,7 @@ void KernelState::UnloadUserModule(const object_ref<UserModule>& module,
     // Call DllMain(DLL_PROCESS_DETACH):
     // https://msdn.microsoft.com/en-us/library/windows/desktop/ms682583%28v=vs.85%29.aspx
     uint64_t args[] = {
-        module->handle(),
+        module->hmodule_ptr(),
         0,  // DLL_PROCESS_DETACH
         0,  // 0 for now, assume XexUnloadImage is like FreeLibrary
     };
@@ -872,6 +1151,9 @@ void KernelState::UnloadUserModule(const object_ref<UserModule>& module,
   assert_true(iter != user_modules_.end());  // Unloading an unregistered module
                                              // is probably really bad
   user_modules_.erase(iter);
+  std::erase_if(pending_process_attaches_, [&module](const auto& pending) {
+    return pending.module.get() == module.get();
+  });
 
   // Ensure this module was not somehow registered twice
   assert_true(std::find_if(user_modules_.begin(), user_modules_.end(),
@@ -917,9 +1199,18 @@ void KernelState::RegisterThread(XThread* thread) {
 void KernelState::UnregisterThread(XThread* thread) {
   auto global_lock = global_critical_region_.Acquire();
   auto it = threads_by_id_.find(thread->thread_id());
-  if (it != threads_by_id_.end()) {
+  if (it != threads_by_id_.end() && it->second == thread) {
     threads_by_id_.erase(it);
   }
+}
+
+// The kernel only notifies DLLs about threads of the title process. A thread of
+// another process taking a DLL's DLL_PROCESS_ATTACH would run the module's
+// process init, including its KeTlsAlloc calls, in that process. Host threads
+// aren't console threads at all.
+static bool NotifiesDlls(XThread* thread) {
+  return thread->is_guest_thread() &&
+         thread->guest_object<X_KTHREAD>()->process_type == X_PROCTYPE_TITLE;
 }
 
 void KernelState::OnThreadExecute(XThread* thread) {
@@ -928,27 +1219,27 @@ void KernelState::OnThreadExecute(XThread* thread) {
   // Must be called on executing thread.
   assert_true(XThread::GetCurrentThread() == thread);
 
+  if (!NotifiesDlls(thread)) {
+    return;
+  }
+
   // Call DllMain(DLL_THREAD_ATTACH) for each user module:
   // https://msdn.microsoft.com/en-us/library/windows/desktop/ms682583%28v=vs.85%29.aspx
   auto thread_state = thread->thread_state();
   for (auto user_module : user_modules_) {
-    if (user_module->is_dll_module() && user_module->entry_point()) {
+    if (user_module->is_dll_module() && user_module->entry_point() &&
+        user_module->is_attached()) {
       uint64_t args[] = {
-          user_module->handle(),
-          user_module->is_attached()
-              ? static_cast<uint64_t>(2)   // DLL_THREAD_ATTACH - Used to call
-                                           // DLL for each thread created.
-              : static_cast<uint64_t>(1),  // DLL_PROCESS_ATTACH - Used only
-                                           // once for initialization.
-          0,                               // 0 because always dynamic
+          user_module->hmodule_ptr(),
+          2,  // DLL_THREAD_ATTACH
+          0,  // 0 because always dynamic
       };
-
-      user_module->is_attached_ = true;
-
       processor()->Execute(thread_state, user_module->entry_point(), args,
                            xe::countof(args));
     }
   }
+  // Imports loaded with the title.
+  AttachPendingModules(thread, 0);
 }
 
 void KernelState::OnThreadExit(XThread* thread) {
@@ -960,10 +1251,12 @@ void KernelState::OnThreadExit(XThread* thread) {
   // Call DllMain(DLL_THREAD_DETACH) for each user module:
   // https://msdn.microsoft.com/en-us/library/windows/desktop/ms682583%28v=vs.85%29.aspx
   auto thread_state = thread->thread_state();
+  const bool notifies_dlls = NotifiesDlls(thread);
   for (auto user_module : user_modules_) {
-    if (user_module->is_dll_module() && user_module->entry_point()) {
+    if (notifies_dlls && user_module->is_dll_module() &&
+        user_module->entry_point() && user_module->is_attached()) {
       uint64_t args[] = {
-          user_module->handle(),
+          user_module->hmodule_ptr(),
           3,  // DLL_THREAD_DETACH
           0,  // 0 because always dynamic
       };
@@ -1048,30 +1341,35 @@ void KernelState::BroadcastNotification(XNotificationID id, uint32_t data) {
 }
 
 void KernelState::CompleteOverlapped(uint32_t overlapped_ptr, X_RESULT result) {
-  CompleteOverlappedEx(overlapped_ptr, result, result, 0);
+  CompleteOverlappedEx(overlapped_ptr, result, result, 0,
+                       XThread::GetCurrentThreadHandle());
 }
 
 void KernelState::CompleteOverlappedEx(uint32_t overlapped_ptr, X_RESULT result,
-                                       uint32_t extended_error,
-                                       uint32_t length) {
+                                       uint32_t extended_error, uint32_t length,
+                                       X_HANDLE thread_handle) {
   auto ptr = memory()->TranslateVirtual(overlapped_ptr);
-  XOverlappedSetResult(ptr, result);
+  // Read before the result, after which a caller polling it may reuse the
+  // overlapped for its next request.
+  const X_HANDLE event_handle = XOverlappedGetEvent(ptr);
+  const uint32_t routine = XOverlappedGetCompletionRoutine(ptr);
+  // Result last, so a caller polling it for completion reads a valid length.
   XOverlappedSetExtendedError(ptr, extended_error);
   XOverlappedSetLength(ptr, length);
-  X_HANDLE event_handle = XOverlappedGetEvent(ptr);
-  if (event_handle) {
+  std::atomic_thread_fence(std::memory_order_release);
+  XOverlappedSetResult(ptr, result);
+  // The event is left unsignaled when there is a completion routine.
+  if (event_handle && !routine) {
     auto ev = object_table()->LookupObject<XEvent>(event_handle);
     assert_not_null(ev);
     if (ev) {
       ev->Set(0, false);
     }
   }
-  if (XOverlappedGetCompletionRoutine(ptr)) {
-    X_HANDLE thread_handle = XOverlappedGetContext(ptr);
+  if (routine) {
     auto thread = object_table()->LookupObject<XThread>(thread_handle);
     if (thread) {
       // Queue APC on the thread that requested the overlapped operation.
-      uint32_t routine = XOverlappedGetCompletionRoutine(ptr);
       thread->EnqueueApc(routine, result, length, overlapped_ptr);
     }
   }
@@ -1090,9 +1388,8 @@ void KernelState::CompleteOverlappedImmediateEx(uint32_t overlapped_ptr,
                                                 X_RESULT result,
                                                 uint32_t extended_error,
                                                 uint32_t length) {
-  auto ptr = memory()->TranslateVirtual(overlapped_ptr);
-  XOverlappedSetContext(ptr, XThread::GetCurrentThreadHandle());
-  CompleteOverlappedEx(overlapped_ptr, result, extended_error, length);
+  CompleteOverlappedEx(overlapped_ptr, result, extended_error, length,
+                       XThread::GetCurrentThreadHandle());
 }
 
 void KernelState::CompleteOverlappedDeferred(
@@ -1138,7 +1435,7 @@ void KernelState::CompleteOverlappedDeferredEx(
     std::function<void()> post_callback) {
   auto ptr = memory()->TranslateVirtual(overlapped_ptr);
   XOverlappedSetResult(ptr, X_ERROR_IO_PENDING);
-  XOverlappedSetContext(ptr, XThread::GetCurrentThreadHandle());
+  const X_HANDLE thread_handle = XThread::GetCurrentThreadHandle();
   X_HANDLE event_handle = XOverlappedGetEvent(ptr);
   if (event_handle) {
     auto ev = object_table()->LookupObject<XObject>(event_handle);
@@ -1148,9 +1445,9 @@ void KernelState::CompleteOverlappedDeferredEx(
       ev.get<XEvent>()->Reset();
     }
   }
-  auto global_lock = global_critical_region_.Acquire();
+  std::lock_guard lock(dispatch_mutex_);
   dispatch_queue_.push_back([this, completion_callback, overlapped_ptr,
-                             pre_callback, post_callback]() {
+                             thread_handle, pre_callback, post_callback]() {
     if (pre_callback) {
       pre_callback();
     }
@@ -1158,7 +1455,8 @@ void KernelState::CompleteOverlappedDeferredEx(
     xe::threading::Sleep(kDeferredOverlappedDelayMillis);
     uint32_t extended_error, length;
     auto result = completion_callback(extended_error, length);
-    CompleteOverlappedEx(overlapped_ptr, result, extended_error, length);
+    CompleteOverlappedEx(overlapped_ptr, result, extended_error, length,
+                         thread_handle);
     if (post_callback) {
       post_callback();
     }
@@ -1168,72 +1466,159 @@ void KernelState::CompleteOverlappedDeferredEx(
 
 bool KernelState::Save(ByteStream* stream) {
   XELOGD("Serializing the kernel...");
+  last_save_jit_stacks_relocatable_ = true;
   stream->Write(kKernelSaveSignature);
 
   // Save the object table
   object_table_.Save(stream);
 
-  // Write the TLS allocation bitmap
-  // We save XThreads absolutely first, as they will execute code upon save
-  // (which could modify the kernel state)
-  auto threads = object_table_.GetObjectsByType<XThread>();
-  uint32_t* num_threads_ptr =
-      reinterpret_cast<uint32_t*>(stream->data() + stream->offset());
-  stream->Write(static_cast<uint32_t>(threads.size()));
+  stream->Write<uint32_t>(XThread::GetNextThreadId());
+  stream->Write<uint32_t>(executable_module_ ? executable_module_->handle()
+                                             : 0u);
+  stream->Write<bool>(has_notified_startup_);
+  stream->Write<bool>(has_notified_live_startup_);
+  stream->Write<bool>(has_notified_xmp_startup_);
+  stream->Write<uint32_t>(notification_position_);
+  stream->Write<uint32_t>(static_cast<uint32_t>(deployment_type_));
+  stream->Write(title_mount_path_);
+  stream->Write<uint32_t>(dash_context_);
+  stream->Write<uint32_t>(ke_timestamp_bundle_ptr_);
+  stream->Write<uint32_t>(kernel_guest_globals_);
+  stream->Write(xbdm_counters_address.data(), sizeof(xbdm_counters_address));
 
-  size_t num_threads = threads.size();
-  XELOGD("Serializing {} threads...", threads.size());
-  for (auto thread : threads) {
-    if (!thread->is_guest_thread()) {
-      // Don't save host threads. They can be reconstructed on startup.
-      num_threads--;
-      continue;
-    }
+  stream->Write<uint32_t>(xam_state_->content_register_callback);
+  stream->Write(&xam_state_->dash_app_info_,
+                sizeof(xam_state_->dash_app_info_));
+  stream->Write(xam_state_->title_input_packet_numbers_.data(),
+                sizeof(xam_state_->title_input_packet_numbers_));
 
-    if (!thread->Save(stream)) {
-      XELOGD("Failed to save thread \"{}\"", thread->name());
-      num_threads--;
+  stream->Write<uint32_t>(static_cast<uint32_t>(kernel_modules_.size()));
+  for (const auto& km : kernel_modules_) {
+    stream->Write(km->name());
+    const auto& handles = km->handles();
+    stream->Write<uint32_t>(static_cast<uint32_t>(handles.size()));
+    if (!handles.empty()) {
+      stream->Write(handles.data(), handles.size() * sizeof(X_HANDLE));
     }
   }
 
-  *num_threads_ptr = static_cast<uint32_t>(num_threads);
+  // We save XThreads absolutely first, as other objects (timers, mutants)
+  // reference XThread handles on restore. Use stream offsets instead of raw
+  // data() pointers so growable ByteStream buffers can reallocate safely.
+  auto threads = object_table_.GetObjectsByType<XThread>();
+  const size_t num_threads_offset = stream->offset();
+  stream->Write<uint32_t>(0);
+
+  uint32_t num_threads = 0;
+  std::unordered_set<XThread*> seen_threads;
+  XELOGD("Serializing {} threads...", threads.size());
+  for (auto thread : threads) {
+    if (!thread || !seen_threads.insert(thread.get()).second) {
+      continue;
+    }
+    if (!thread->is_guest_thread()) {
+      // Don't save host threads. They can be reconstructed/rebound on restore.
+      continue;
+    }
+    if (!thread->Save(stream)) {
+      XELOGE("XSAV: failed to save guest thread {:08X} ({})", thread->handle(),
+             thread->name());
+      return false;
+    }
+    if (!thread->last_save_jit_stack_relocatable()) {
+      last_save_jit_stacks_relocatable_ = false;
+    }
+    ++num_threads;
+  }
+  {
+    const size_t cur_offset = stream->offset();
+    stream->set_offset(num_threads_offset);
+    stream->Write<uint32_t>(num_threads);
+    stream->set_offset(cur_offset);
+  }
 
   // Save all other objects
   auto objects = object_table_.GetAllObjects();
-  uint32_t* num_objects_ptr =
-      reinterpret_cast<uint32_t*>(stream->data() + stream->offset());
-  stream->Write(static_cast<uint32_t>(objects.size()));
+  const size_t num_objects_offset = stream->offset();
+  stream->Write<uint32_t>(0);
 
-  size_t num_objects = objects.size();
-  XELOGD("Serializing {} objects...", num_objects);
+  uint32_t num_objects = 0;
+  std::unordered_set<XObject*> seen_objects;
+  XELOGD("Serializing {} objects...", objects.size());
   for (auto object : objects) {
-    auto prev_offset = stream->offset();
-
-    // A user module is a host object only to stay out of the title's handle
-    // numbering, so it still saves.
-    bool user_module = object->type() == XObject::Type::Module &&
-                       static_cast<XModule*>(object.get())->module_type() ==
-                           XModule::ModuleType::kUserModule;
-    if ((object->is_host_object() && !user_module) ||
-        object->type() == XObject::Type::Thread) {
-      // Don't save host objects or save XThreads again
-      num_objects--;
+    if (!object || !seen_objects.insert(object.get()).second) {
+      continue;
+    }
+    // Skip internal host infrastructure (pooled I/O events, DPC events, host
+    // worker threads), kernel modules (saved separately above), threads (saved
+    // first above), and non-serializable types. Native GetNativeObject sync
+    // objects (XEvent/XSemaphore/XMutant/XTimer) have host_object_=true to stay
+    // out of guest handle numbering, but internal_kernel_object_=false, so they
+    // MUST be saved to match the kXObjSignature handles stashed in guest RAM.
+    const bool is_kernel_module =
+        object->type() == XObject::Type::Module &&
+        static_cast<XModule*>(object.get())->module_type() ==
+            XModule::ModuleType::kKernelModule;
+    const bool skip_type = object->type() == XObject::Type::Thread ||
+                           object->type() == XObject::Type::Device ||
+                           object->type() == XObject::Type::Session ||
+                           object->type() == XObject::Type::Undefined;
+    if (object->is_internal_kernel_object() || is_kernel_module || skip_type) {
       continue;
     }
 
     stream->Write<uint32_t>(static_cast<uint32_t>(object->type()));
     if (!object->Save(stream)) {
-      XELOGD("Did not save object of type {}",
-             static_cast<uint32_t>(object->type()));
-      assert_always();
+      XELOGE("XSAV: failed to save guest object {:08X} (type {})",
+             object->handle(), static_cast<uint32_t>(object->type()));
+      return false;
+    }
+    ++num_objects;
+  }
+  {
+    const size_t cur_offset = stream->offset();
+    stream->set_offset(num_objects_offset);
+    stream->Write<uint32_t>(num_objects);
+    stream->set_offset(cur_offset);
+  }
 
-      // Revert backwards and overwrite if a save failed.
-      stream->set_offset(prev_offset);
-      num_objects--;
+  stream->Write<uint32_t>(static_cast<uint32_t>(notify_listeners_.size()));
+  for (const auto& listener : notify_listeners_) {
+    stream->Write<uint32_t>(listener ? listener->handle() : 0u);
+  }
+
+  stream->Write<uint32_t>(static_cast<uint32_t>(terminate_notifications_.size()));
+  for (const auto& n : terminate_notifications_) {
+    stream->Write<uint32_t>(n.guest_routine);
+    stream->Write<uint32_t>(n.priority);
+  }
+
+  stream->Write<uint32_t>(static_cast<uint32_t>(pending_process_attaches_.size()));
+  for (const auto& pending : pending_process_attaches_) {
+    stream->Write<uint32_t>(pending.module ? pending.module->handle() : 0u);
+    stream->Write<uint32_t>(pending.loader_thread_id);
+  }
+
+  for (auto& dpcs : processor_dpcs_) {
+    const bool started = dpcs.started.load(std::memory_order_acquire);
+    stream->Write<bool>(started);
+    if (started) {
+      if (!dpcs.event || !dpcs.event->Save(stream)) {
+        return false;
+      }
+      if (!dpcs.thread || !dpcs.thread->SaveFiberHostThread(stream)) {
+        return false;
+      }
+      std::lock_guard<std::mutex> lock(dpcs.lock);
+      stream->Write<uint32_t>(static_cast<uint32_t>(dpcs.queue.size()));
+      for (const auto& entry : dpcs.queue) {
+        stream->Write<uint32_t>(entry.dpc_ptr);
+        stream->Write<uint32_t>(entry.arg1);
+        stream->Write<uint32_t>(entry.arg2);
+      }
     }
   }
 
-  *num_objects_ptr = static_cast<uint32_t>(num_objects);
   return true;
 }
 
@@ -1287,38 +1672,302 @@ bool KernelState::Restore(ByteStream* stream) {
   // Restore the object table
   object_table_.Restore(stream);
 
-  // TLS bitmap is now stored per-process in X_KPROCESS structures (in guest
-  // memory) Skip reading old global TLS bitmap if present in old save files
-  auto num_bitmap_entries = stream->Read<uint32_t>();
-  for (uint32_t i = 0; i < num_bitmap_entries; i++) {
-    stream->Read<uint64_t>();  // Discard old data
+  const uint32_t saved_next_thread_id = stream->Read<uint32_t>();
+  XThread::SetNextThreadId(
+      std::max(XThread::GetNextThreadId(), saved_next_thread_id));
+  const uint32_t exec_handle = stream->Read<uint32_t>();
+  has_notified_startup_ = stream->Read<bool>();
+  has_notified_live_startup_ = stream->Read<bool>();
+  has_notified_xmp_startup_ = stream->Read<bool>();
+  notification_position_ = stream->Read<uint32_t>();
+  deployment_type_ = static_cast<XDeploymentType>(stream->Read<uint32_t>());
+  title_mount_path_ = stream->Read<std::string>();
+  dash_context_ = stream->Read<uint32_t>();
+  ke_timestamp_bundle_ptr_ = stream->Read<uint32_t>();
+  kernel_guest_globals_ = stream->Read<uint32_t>();
+  stream->Read(xbdm_counters_address.data(), sizeof(xbdm_counters_address));
+
+  xam_state_->content_register_callback = stream->Read<uint32_t>();
+  stream->Read(&xam_state_->dash_app_info_,
+               sizeof(xam_state_->dash_app_info_));
+  stream->Read(xam_state_->title_input_packet_numbers_.data(),
+               sizeof(xam_state_->title_input_packet_numbers_));
+
+  const uint32_t km_count = stream->Read<uint32_t>();
+  for (uint32_t i = 0; i < km_count; ++i) {
+    const std::string km_name = stream->Read<std::string>();
+    const uint32_t hcount = stream->Read<uint32_t>();
+    std::vector<X_HANDLE> km_handles(hcount);
+    if (hcount > 0) {
+      stream->Read(km_handles.data(), hcount * sizeof(X_HANDLE));
+    }
+    for (auto& km : kernel_modules_) {
+      if (km && km->name() == km_name) {
+        km->handles() = km_handles;
+        for (X_HANDLE h : km_handles) {
+          object_table_.RestoreHandle(h, km.get());
+        }
+        break;
+      }
+    }
+  }
+
+  if (stream->has_error()) {
+    XELOGE("KernelState::Restore: stream error before threads (off={}/{})",
+           stream->offset(), stream->data_length());
+    return false;
   }
 
   uint32_t num_threads = stream->Read<uint32_t>();
-  XELOGD("Loading {} threads...", num_threads);
+  XELOGI("XSAV KernelState::Restore: loading {} threads (off={}/{})",
+         num_threads, stream->offset(), stream->data_length());
   for (uint32_t i = 0; i < num_threads; i++) {
     auto thread = XObject::Restore(this, XObject::Type::Thread, stream);
-    if (!thread) {
-      // Can't continue the restore or we risk misalignment.
-      assert_always();
+    if (!thread || stream->has_error()) {
+      XELOGE("KernelState::Restore: failed at thread {}/{} (off={}/{})", i,
+             num_threads, stream->offset(), stream->data_length());
       return false;
     }
   }
 
   uint32_t num_objects = stream->Read<uint32_t>();
-  XELOGD("Loading {} objects...", num_objects);
+  XELOGI("XSAV KernelState::Restore: loading {} objects (off={}/{})",
+         num_objects, stream->offset(), stream->data_length());
   for (uint32_t i = 0; i < num_objects; i++) {
     uint32_t type = stream->Read<uint32_t>();
-
+    if (stream->has_error()) {
+      XELOGE("KernelState::Restore: stream error reading type for object {}/{}",
+             i, num_objects);
+      return false;
+    }
     auto obj = XObject::Restore(this, XObject::Type(type), stream);
-    if (!obj) {
-      // Can't continue the restore or we risk misalignment.
-      assert_always();
+    if (!obj || stream->has_error()) {
+      XELOGE("KernelState::Restore: failed at object {}/{} type={} (off={}/{})",
+             i, num_objects, type, stream->offset(), stream->data_length());
       return false;
     }
   }
 
+  const uint32_t listener_count = stream->Read<uint32_t>();
+  std::vector<uint32_t> listener_handles(listener_count);
+  for (uint32_t i = 0; i < listener_count; ++i) {
+    listener_handles[i] = stream->Read<uint32_t>();
+  }
+  {
+    auto global_lock = global_critical_region_.Acquire();
+    notify_listeners_.clear();
+    for (uint32_t h : listener_handles) {
+      if (auto listener = object_table_.LookupObject<XNotifyListener>(h)) {
+        notify_listeners_.push_back(std::move(listener));
+      }
+    }
+  }
+
+  const uint32_t term_count = stream->Read<uint32_t>();
+  terminate_notifications_.clear();
+  terminate_notifications_.reserve(term_count);
+  for (uint32_t i = 0; i < term_count; ++i) {
+    TerminateNotification n;
+    n.guest_routine = stream->Read<uint32_t>();
+    n.priority = stream->Read<uint32_t>();
+    terminate_notifications_.push_back(n);
+  }
+
+  const uint32_t attach_count = stream->Read<uint32_t>();
+  pending_process_attaches_.clear();
+  for (uint32_t i = 0; i < attach_count; ++i) {
+    const uint32_t mod_handle = stream->Read<uint32_t>();
+    const uint32_t loader_tid = stream->Read<uint32_t>();
+    if (auto mod = object_table_.LookupObject<UserModule>(mod_handle)) {
+      pending_process_attaches_.push_back({std::move(mod), loader_tid});
+    }
+  }
+
+  for (uint8_t cpu = 0; cpu < 6; ++cpu) {
+    auto& dpcs = processor_dpcs_[cpu];
+    const bool started = stream->Read<bool>();
+    if (started) {
+      dpcs.event = XEvent::Restore(this, stream);
+      if (!dpcs.event) {
+        return false;
+      }
+      dpcs.event->set_internal_kernel_object(true);
+      dpcs.thread = XHostThread::RestoreFiberHostThread(
+          this, stream, [this, cpu]() {
+            RunProcessorDpcs(cpu);
+            return 0;
+          });
+      if (!dpcs.thread) {
+        return false;
+      }
+      const uint32_t qcount = stream->Read<uint32_t>();
+      {
+        std::lock_guard<std::mutex> lock(dpcs.lock);
+        dpcs.queue.clear();
+        for (uint32_t q = 0; q < qcount; ++q) {
+          QueuedDpc entry;
+          entry.dpc_ptr = stream->Read<uint32_t>();
+          entry.arg1 = stream->Read<uint32_t>();
+          entry.arg2 = stream->Read<uint32_t>();
+          dpcs.queue.push_back(entry);
+        }
+      }
+      dpcs.started.store(true, std::memory_order_release);
+    }
+  }
+
+  executable_module_ =
+      exec_handle ? object_table_.LookupObject<UserModule>(exec_handle)
+                  : nullptr;
+  // Release any retained user modules not present in this checkpoint BEFORE
+  // memory_->Restore(), since ~UserModule() calls XexModule::Unload().
+  retained_user_modules_.clear();
+  object_table_.ClearEmptyHostSlots();
+
   return true;
+}
+
+void KernelState::PauseForCheckpoint() {
+  xe::threading::PauseTimerQueue();
+  guest_scheduler_->Pause();
+  if (dispatch_thread_running_) {
+    std::unique_lock lock(dispatch_mutex_);
+    dispatch_idle_cv_.wait(lock, [this]() {
+      return (!dispatch_busy_ && dispatch_queue_.empty()) ||
+             !dispatch_thread_running_;
+    });
+    dispatch_paused_ = true;
+  }
+}
+
+void KernelState::ResumeFromCheckpoint() {
+  {
+    std::lock_guard lock(dispatch_mutex_);
+    dispatch_paused_ = false;
+  }
+  dispatch_cond_.notify_all();
+  guest_scheduler_->Resume();
+  xe::threading::ResumeTimerQueue();
+}
+
+void KernelState::PrepareForRestore() {
+  if (dispatch_thread_running_) {
+    std::unique_lock lock(dispatch_mutex_);
+    dispatch_idle_cv_.wait(lock, [this]() {
+      return !dispatch_busy_ || !dispatch_thread_running_;
+    });
+    dispatch_queue_.clear();
+    dispatch_dpcs_.clear();
+  }
+
+  XTimer::CancelAll();
+
+  for (auto& socket : object_table_.GetObjectsByType<XSocket>()) {
+    socket->Close();
+  }
+  DrainSocketIo();
+
+  {
+    auto global_lock = global_critical_region_.Acquire();
+    retained_user_modules_ = std::move(user_modules_);
+    user_modules_.clear();
+    pending_process_attaches_.clear();
+    terminate_notifications_.clear();
+    notify_listeners_.clear();
+    executable_module_.reset();
+  }
+
+  for (auto& dpcs : processor_dpcs_) {
+    {
+      std::lock_guard<std::mutex> lock(dpcs.lock);
+      dpcs.queue.clear();
+    }
+    dpcs.started.store(false, std::memory_order_release);
+  }
+
+  guest_scheduler_->PrepareForRestore();
+  {
+    auto threads = object_table_.GetObjectsByType<XThread>();
+    for (auto& thread : threads) {
+      if (thread && thread->fiber()) {
+        thread->ReclaimExited();
+      }
+    }
+  }
+  for (auto& dpcs : processor_dpcs_) {
+    dpcs.thread.reset();
+    dpcs.event.reset();
+  }
+
+  object_table_.Reset();
+}
+
+bool KernelState::RelocateRestoredJitStacks() {
+  auto threads = object_table_.GetObjectsByType<XThread>();
+  std::unordered_set<XThread*> seen_threads;
+  for (auto& thread : threads) {
+    if (!thread || !seen_threads.insert(thread.get()).second) {
+      continue;
+    }
+    if (thread->fiber() && thread->HasRestoredJitStack()) {
+      if (!thread->RelocateRestoredJitStack()) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+void KernelState::PostMemoryRestore() {
+  for (auto& obj : object_table_.GetAllObjects()) {
+    if (obj) {
+      obj->PostRestore();
+    }
+  }
+
+  RebindHostThreadHandle(dispatch_thread_.get());
+  {
+    std::lock_guard<std::mutex> lock(io_event_lock_);
+    for (auto& ev : idle_io_events_) {
+      if (ev && ev->handles().empty()) {
+        object_table_.AddHandle(ev.get(), nullptr);
+      }
+    }
+  }
+
+  auto threads = object_table_.GetObjectsByType<XThread>();
+  std::unordered_set<XThread*> seen_threads;
+  for (auto& thread : threads) {
+    if (!thread || !seen_threads.insert(thread.get()).second) {
+      continue;
+    }
+    if (thread->fiber()) {
+      guest_scheduler_->EnqueueRestoredThread(thread.get());
+    } else if (thread->is_guest_thread() && thread->is_running() &&
+               thread->thread() && thread->suspend_count() == 0) {
+      thread->Resume();
+    }
+  }
+}
+
+object_ref<UserModule> KernelState::TakeRetainedUserModuleForRestore(
+    const std::string_view path) {
+  for (auto it = retained_user_modules_.begin();
+       it != retained_user_modules_.end(); ++it) {
+    if ((*it)->Matches(path) || (*it)->path() == path) {
+      object_ref<UserModule> mod = std::move(*it);
+      retained_user_modules_.erase(it);
+      return mod;
+    }
+  }
+  return nullptr;
+}
+
+void KernelState::RebindHostThreadHandle(XHostThread* thread) {
+  if (!thread || !thread->handles().empty()) {
+    return;
+  }
+  object_table_.AddHandle(thread, nullptr);
 }
 
 std::bitset<4> KernelState::GetConnectedUsers() const {
@@ -1340,11 +1989,169 @@ void KernelState::BeginDPCImpersonation(cpu::ppc::PPCContext* context,
 }
 void KernelState::EndDPCImpersonation(cpu::ppc::PPCContext* context,
                                       DPCImpersonationScope& end_scope) {
+  // DPCs the routine queued run before the CPU leaves DISPATCH_LEVEL.
+  xboxkrnl::xeRunDeferredDpcs(context);
   auto kpcr = context->TranslateVirtualGPR<X_KPCR*>(context->r[13]);
   xenia_assert(kpcr->prcb_data.dpc_active == 1);
   kpcr->current_irql = end_scope.previous_irql_;
   kpcr->prcb_data.dpc_active = 0;
 }
+void KernelState::QueueDpc(uint32_t dpc_ptr, uint32_t arg1, uint32_t arg2) {
+  auto target = memory()->TranslateVirtual<XDPC*>(dpc_ptr);
+  const uint8_t desired_cpu = target->desired_cpu_number;
+  if (target->routine && desired_cpu && desired_cpu <= 6 &&
+      processor_dpcs_[desired_cpu - 1].started.load(
+          std::memory_order_acquire)) {
+    QueueProcessorDpc(desired_cpu - 1, dpc_ptr, arg1, arg2);
+    return;
+  }
+  {
+    std::lock_guard lock(dispatch_mutex_);
+    if (std::find(dispatch_dpcs_.begin(), dispatch_dpcs_.end(), dpc_ptr) !=
+        dispatch_dpcs_.end()) {
+      return;
+    }
+    dispatch_dpcs_.push_back(dpc_ptr);
+    dispatch_queue_.push_back([this, dpc_ptr, arg1, arg2]() {
+      {
+        std::lock_guard lock(dispatch_mutex_);
+        auto it =
+            std::find(dispatch_dpcs_.begin(), dispatch_dpcs_.end(), dpc_ptr);
+        // KeRemoveQueueDpc took it back.
+        if (it == dispatch_dpcs_.end()) {
+          return;
+        }
+        dispatch_dpcs_.erase(it);
+      }
+      auto context = XThread::GetCurrentThread()->thread_state()->context();
+      DPCImpersonationScope dpc_scope{};
+      BeginDPCImpersonation(context, dpc_scope);
+      xboxkrnl::xeRunDpc(context, dpc_ptr, arg1, arg2);
+      EndDPCImpersonation(context, dpc_scope);
+    });
+  }
+  dispatch_cond_.notify_all();
+}
+
+void KernelState::StartProcessorDpcThread(uint8_t cpu) {
+  auto& dpcs = processor_dpcs_[cpu];
+  if (dpcs.started.load(std::memory_order_acquire) ||
+      !GuestScheduler::enabled()) {
+    return;
+  }
+  auto global_lock = global_critical_region_.Acquire();
+  if (dpcs.thread) {
+    return;
+  }
+  dpcs.event = object_ref<XEvent>(new XEvent(this, true));
+  dpcs.event->set_internal_kernel_object(true);
+  dpcs.event->Initialize(false, false);
+  dpcs.thread = object_ref<XHostThread>(new XHostThread(
+      this, 128 * 1024, (1u << cpu) << 24,
+      [this, cpu]() {
+        RunProcessorDpcs(cpu);
+        return 0;
+      },
+      GetSystemProcess(), true));
+  dpcs.thread->set_can_debugger_suspend(true);
+  dpcs.thread->set_name(fmt::format("DPC Processor {}", cpu));
+  if (XFAILED(dpcs.thread->Create())) {
+    dpcs.thread.reset();
+    dpcs.event.reset();
+    return;
+  }
+  // At the top priority, as a DPC interrupts what runs below DISPATCH_LEVEL.
+  dpcs.thread->SetPriority(31);
+  dpcs.started.store(true, std::memory_order_release);
+}
+
+std::deque<KernelState::QueuedDpc>::iterator KernelState::ProcessorDpcs::Find(
+    uint32_t dpc_ptr) {
+  return std::find_if(
+      queue.begin(), queue.end(),
+      [dpc_ptr](const QueuedDpc& entry) { return entry.dpc_ptr == dpc_ptr; });
+}
+
+bool KernelState::QueueProcessorDpc(uint8_t cpu, uint32_t dpc_ptr,
+                                    uint32_t arg1, uint32_t arg2) {
+  auto& dpcs = processor_dpcs_[cpu];
+  {
+    std::lock_guard lock(dpcs.lock);
+    if (dpcs.Find(dpc_ptr) != dpcs.queue.end()) {
+      return false;
+    }
+    dpcs.queue.push_back({dpc_ptr, arg1, arg2});
+  }
+  // Only the guest's copy; the runner takes the arguments from the host queue
+  // so dpcs.lock is never held across a guest memory access.
+  auto dpc = memory()->TranslateVirtual<XDPC*>(dpc_ptr);
+  dpc->arg1 = arg1;
+  dpc->arg2 = arg2;
+  dpcs.event->Set(0, false);
+  return true;
+}
+
+bool KernelState::IsProcessorDpcQueued(uint8_t cpu, uint32_t dpc_ptr) {
+  auto& dpcs = processor_dpcs_[cpu];
+  if (!dpcs.started.load(std::memory_order_acquire)) {
+    return false;
+  }
+  std::lock_guard lock(dpcs.lock);
+  return dpcs.Find(dpc_ptr) != dpcs.queue.end();
+}
+
+bool KernelState::RemoveProcessorDpc(uint32_t dpc_ptr) {
+  for (auto& dpcs : processor_dpcs_) {
+    std::lock_guard lock(dpcs.lock);
+    auto it = dpcs.Find(dpc_ptr);
+    if (it != dpcs.queue.end()) {
+      dpcs.queue.erase(it);
+      return true;
+    }
+  }
+  return false;
+}
+
+void KernelState::RunProcessorDpcs(uint8_t cpu) {
+  auto& dpcs = processor_dpcs_[cpu];
+  XThread* self = XThread::GetCurrentThread();
+  auto context = self->thread_state()->context();
+  while (true) {
+    dpcs.event->Wait(0, 0, 0, nullptr);
+    XThread::ScopedUncheckpointableYield unckpt(self);
+    DPCImpersonationScope dpc_scope{};
+    BeginDPCImpersonation(context, dpc_scope);
+    while (true) {
+      // Its arguments are taken as it leaves the queue, so KeInsertQueueDpc
+      // may queue it again before it runs.
+      QueuedDpc entry;
+      {
+        std::lock_guard lock(dpcs.lock);
+        if (dpcs.queue.empty()) {
+          break;
+        }
+        entry = dpcs.queue.front();
+        dpcs.queue.pop_front();
+      }
+      const uint64_t started = Clock::host_tick_count_raw();
+      xboxkrnl::xeRunDpc(context, entry.dpc_ptr, entry.arg1, entry.arg2);
+      guest_scheduler_->NoteTargetedDpc(Clock::host_tick_count_raw() -
+                                        started);
+    }
+    EndDPCImpersonation(context, dpc_scope);
+  }
+}
+
+bool KernelState::RemoveDpc(uint32_t dpc_ptr) {
+  std::lock_guard lock(dispatch_mutex_);
+  auto it = std::find(dispatch_dpcs_.begin(), dispatch_dpcs_.end(), dpc_ptr);
+  if (it == dispatch_dpcs_.end()) {
+    return false;
+  }
+  dispatch_dpcs_.erase(it);
+  return true;
+}
+
 void KernelState::EmulateCPInterruptDPC(uint32_t interrupt_callback,
                                         uint32_t interrupt_callback_data,
                                         uint32_t source, uint32_t cpu) {

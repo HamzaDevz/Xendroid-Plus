@@ -225,14 +225,7 @@ class XexModule : public xe::cpu::Module {
     return (xex_header()->module_flags & XEX_MODULE_TITLE) != 0;
   }
 
-  bool is_valid_executable() const {
-    assert_not_zero(base_address_);
-    if (!base_address_) {
-      return false;
-    }
-    uint8_t* buffer = memory()->TranslateVirtual(base_address_);
-    return *(uint32_t*)buffer == 0x905A4D;
-  }
+  bool is_valid_executable() const;
 
   bool is_patch() const {
     assert_not_null(xex_header());
@@ -251,6 +244,13 @@ class XexModule : public xe::cpu::Module {
   // code patching and before the entry point runs.
   void PrecompileStaticInitializers();
 
+  uint32_t low_address() const { return low_address_; }
+  uint32_t high_address() const { return high_address_; }
+  bool IsCodeAddress(uint32_t address) const {
+    return !(address & 3) && address >= low_address_ && address < high_address_;
+  }
+  bool ReadsVscr() const;
+
  protected:
   std::unique_ptr<Function> CreateFunction(uint32_t address) override;
 
@@ -258,14 +258,17 @@ class XexModule : public xe::cpu::Module {
   void PrecompileKnownFunctions();
   void PrecompileDiscoveredFunctions();
   std::vector<uint32_t> FindStaticInitializers() const;
-  bool IsCodeAddress(uint32_t address) const {
-    return !(address & 3) && address >= low_address_ && address < high_address_;
-  }
   std::vector<uint32_t> PreanalyzeCode();
   friend struct XexInfoCache;
   void ReadSecurityInfo();
+  // Whether the image matches the page digest chain. section_digest hashes
+  // the first page region with its descriptor and each data_digest hashes the
+  // next region with its descriptor.
+  bool PageDigestsMatch() const;
 
   int ReadImage(const void* xex_addr, size_t xex_length, const uint8_t* key);
+  bool AllocImage(uint32_t size);
+  void ReleaseImage();
   int ReadImageUncompressed(const void* xex_addr, size_t xex_length);
   int ReadImageBasicCompressed(const void* xex_addr, size_t xex_length);
   int ReadImageCompressed(const void* xex_addr, size_t xex_length);
@@ -291,6 +294,7 @@ class XexModule : public xe::cpu::Module {
 
   uint8_t session_key_[0x10];
   bool is_dev_kit_ = false;
+  bool image_allocated_ = false;  // Image memory at base_address_ is ours?
 
   bool loaded_ = false;         // Loaded into memory?
   bool finished_load_ = false;  // PE/imports/symbols/etc all loaded?

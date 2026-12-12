@@ -14,12 +14,19 @@ object SettingsSchema {
 
     val categories: List<SettingsCategory> = listOf(
 
+        SettingsCategory("ZeroFG", listOf(
+            l("Vulkan", "zerofg_mode", "Frame generation (ZeroFG)", "off",
+                "off" to "Off", "reallyzero" to "On"),
+            l("Vulkan", "zerofg_multiplier", "Frame generation multiplier", "2",
+                "2" to "x2", "3" to "x3", "4" to "x4"),
+        )),
+
         SettingsCategory("Vulkan", listOf(
             b("Vulkan", "vulkan_sparse_shared_memory", "Sparse shared memory", true),
             b("Vulkan", "vulkan_log_debug_messages", "Log debug messages", false),
             b("Vulkan", "vulkan_validation", "Validation layers", false),
             b("Vulkan", "vulkan_renderdoc_capture", "RenderDoc capture layer", false),
-            b("Vulkan", "vulkan_allow_present_mode_immediate", "Allow present mode: immediate", true),
+            b("Vulkan", "vulkan_allow_present_mode_immediate", "Allow present mode: immediate", false),
             b("Vulkan", "vulkan_allow_present_mode_mailbox", "Allow present mode: mailbox", false),
             b("Vulkan", "vulkan_allow_present_mode_fifo_relaxed", "Allow present mode: FIFO relaxed", true),
             b("Vulkan", "vulkan_async_skip_draws", "Async skip draws", true),
@@ -42,7 +49,7 @@ object SettingsSchema {
                 "" to "None (no TU_DEBUG flags, GMEM)", "sysmem" to "sysmem (untiled, slower)",
                 "sysmem,nolrz" to "sysmem + nolrz (LRZ off, perf diagnostic)",
                 "sysmem,noubwc" to "sysmem + noubwc (UBWC off, perf diagnostic)"),
-            b("Vulkan", "vulkan_in_pass_resolve", "In-pass EDRAM resolve", true),
+            b("Vulkan", "vulkan_in_pass_resolve", "In-pass EDRAM resolve", false),
             b("Vulkan", "vulkan_resolve_to_texture_promote", "Resolve-to-texture: promote", true),
             b("Vulkan", "vulkan_resolve_to_texture", "Resolve-to-texture: store", true),
             b("Vulkan", "vulkan_resolve_to_texture_serve", "Resolve-to-texture: skip upload", true),
@@ -50,6 +57,15 @@ object SettingsSchema {
             // reuse is on) picks edge's bitmask gate vs the content-hash gate for A/B.
             b("Vulkan", "vulkan_cache_texture_descriptors", "Cache texture descriptors", true),
             b("Vulkan", "vulkan_texture_descriptor_reuse_edge", "Texture descriptor gate: edge (off = hash)", false),
+            b("Vulkan", "vulkan_xclipse_bc_transcode", "Samsung Xclipse BCn compute transcode", true),
+            b("Vulkan", "vulkan_msaa_4x_as_2x2", "EDRAM 4x MSAA as 2x2 single-sample (AFBC)", true),
+            b("Vulkan", "vulkan_adreno_bcenabler", "Adreno 6xx hardware BCn enabler", true),
+            b("Vulkan", "vulkan_memexport_batch", "Batch vertex memexport compute dispatches", true),
+            b("Vulkan", "vulkan_tight_render_area", "Tight TBDR render area from dirty/scissor bounds", true),
+            b("Vulkan", "vulkan_shader_object", "Shader objects (VK_EXT_shader_object)", false),
+            b("Vulkan", "vulkan_graphics_pipeline_library", "Graphics pipeline library (VK_EXT_GPL)", true),
+            l("Vulkan", "vulkan_android_present_divisor", "Swapchain size divisor", "0",
+                "0" to "Auto", "1" to "Native panel", "2" to "Half (÷2)", "3" to "Third (÷3)"),
         )),
 
         SettingsCategory("Video", listOf(
@@ -83,9 +99,13 @@ object SettingsSchema {
         )),
 
         SettingsCategory("Storage", listOf(
+            b("Storage", "iso_stream_pread", "Stream ISO discs on demand (pread64)", true),
             b("Storage", "mount_scratch", "Mount scratch", false),
             b("Storage", "mount_cache", "Mount cache", false),
             b("Storage", "mount_memory_unit", "Mount memory unit (MU)", false),
+            t("Storage", "content_loose_dirs", "Loose content directories (TU/DLC)", "", "/storage/emulated/0/Xbox360/DLC"),
+            t("Storage", "content_root_secondary", "Secondary content root", "", "/storage/sdcard1/XenDroid/content"),
+            b("Storage", "auto_disc_swap", "Automatic disc swap", false),
         )),
 
         SettingsCategory("Kernel", listOf(
@@ -113,6 +133,12 @@ object SettingsSchema {
             b("Kernel", "apply_title_update", "Apply title update", true),
             b("Kernel", "kernel_debug_monitor", "Kernel debug monitor", false),
             b("Kernel", "network_enabled", "Networking", true),
+            b("Kernel", "file_read_no_apc_inline", "Defer file-read APC completion", false),
+        )),
+
+        SettingsCategory("Network", listOf(
+            b("Network", "systemlink", "System link (LAN)", false),
+            t("Network", "systemlink_peers", "Other consoles (VPN)", "", "100.64.0.2, 10.147.17.5"),
         )),
 
         SettingsCategory("Controller", listOf(
@@ -128,13 +154,19 @@ object SettingsSchema {
         SettingsCategory("HID", listOf(
             l("HID", "hid", "HID backend", "android",
                 "android" to "android", "nop" to "nop"),
+            l("HID", "jit_frame_start", "Just-in-time frame start", "0",
+                "0" to "Off", "1" to "Always on", "2" to "Auto (-20 ms latency)"),
         )),
 
         SettingsCategory("Memory", listOf(
             i("Memory", "mmap_address_high", "mmap address high", 8, 2, 63),
+            b("Memory", "shm_coalesce_writewatch_pages", "Coalesce 64 KB writewatch page faults", true),
             b("Memory", "scribble_heap", "Scribble heap", false),
             b("Memory", "protect_zero", "Protect zero page", true),
-            b("Memory", "writable_executable_memory", "Writable executable memory", true),
+            // W^X contract: Memory|a64_wx_dual_mapping = true (TOML-only default) uses
+            // r-xs + rw-s dual-mapping after live SELinux probe; writable_executable_memory = true
+            // permits RWX fallback when W^X dual-mapping is disabled or fails the probe.
+            b("Memory", "writable_executable_memory", "Writable executable memory (RWX fallback)", true),
             b("Memory", "protect_on_release", "Protect on release", false),
             b("Memory", "ignore_offset_for_ranged_allocations", "Ignore offset for ranged allocations", false),
         )),
@@ -155,7 +187,8 @@ object SettingsSchema {
                 "bilinear" to "bilinear", "cas" to "cas", "fsr" to "fsr",
                 "sgsr" to "sgsr (experimental)",
                 "lanczos" to "lanczos (sharp, no halos)",
-                "crt" to "crt (scanlines)"),  // "" => bilinear (no selection)
+                "crt" to "crt (scanlines)",
+                "sgsr_edge" to "SGSR1 Edge Direction"),  // "" => bilinear (no selection)
             l("Display", "postprocess_ffx_cas_additional_sharpness", "CAS: extra sharpness", "0.0",
                 "0.0" to "0.0", "0.25" to "0.25", "0.5" to "0.5", "0.75" to "0.75", "1.0" to "1.0"),
             l("Display", "postprocess_ffx_fsr_sharpness_reduction", "FSR: sharpness reduction", "0.2",
@@ -177,7 +210,7 @@ object SettingsSchema {
             // A dropdown, not a slider: only a few values are meaningful, and "unlimited"
             // needs to be an explicit choice rather than the bottom of a range.
             l("GPU", "framerate_limit", "Frame rate limit", "60",
-                "60" to "60 FPS", "30" to "30 FPS", "45" to "45 FPS",
+                "60" to "60 FPS", "15" to "15 FPS", "20" to "20 FPS", "30" to "30 FPS", "40" to "40 FPS", "45" to "45 FPS",
                 "90" to "90 FPS", "120" to "120 FPS", "0" to "Unlimited"),
             b("GPU", "guest_display_refresh_cap", "Cap guest display refresh (VSync)", true),
             // vulkan_texture_cache: -1 leaves each sampler as the game set it.
@@ -245,14 +278,26 @@ object SettingsSchema {
                 "1" to "1x", "2" to "2x", "3" to "3x"),
             l("GPU", "draw_resolution_scale_threshold", "Keep narrow surfaces at native size", "0",
                 "0" to "Off", "80" to "up to 80 px", "160" to "up to 160 px", "320" to "up to 320 px", "640" to "up to 640 px"),
+            l("GPU", "gpu_texture_lod_bias", "Texture LOD bias", "0",
+                "0" to "Off (game default)", "1" to "+1 (half-res mips)", "2" to "+2 (quarter-res mips)"),
             b("GPU", "draw_resolution_scaled_texture_offsets", "Draw resolution-scaled texture offsets", true),
             l("GPU", "gpu", "GPU backend", "vulkan",
                 "vulkan" to "vulkan", "null" to "null"),
             b("GPU", "depth_float24_convert_in_pixel_shader", "Depth float24 convert in pixel shader", false),
             b("GPU", "value_convert_7e3_8888_reuse", "value_convert_7e3_8888_reuse", true),
+            b("GPU", "spirv_forward_jump_segments", "Acyclic forward-jump SPIR-V segments", true),
+            b("GPU", "spirv_nonfinite_safe_fmul", "Static non-finite analysis for native FMul", true),
+            b("GPU", "spirv_texture_iscale_specialization", "Specialize integer-scaled texture fetches", true),
+            b("GPU", "vulkan_shader_register_ssa", "Promote Xenos GPRs to SPIR-V SSA", true),
+            b("GPU", "vulkan_fable2_float24_depth", "Quantize float24 fragment depth (Fable II)", false),
+            b("GPU", "vulkan_defer_resolve_clears", "Defer resolve clears", true),
+            b("GPU", "vulkan_auto_vrs_thermal", "Thermal auto-VRS", false),
         )),
 
         SettingsCategory("CPU", listOf(
+            b("CPU", "a64_call_aware_volatile_gprs", "Call-aware volatile GPR allocation (16 GPRs)", true),
+            b("CPU", "a64_fast_vmx_estimates", "Fast ARM64 VMX reciprocal/rsqrt estimates", false),
+            b("CPU", "enable_early_precompilation", "Precompile .pdata functions on module load", false),
             b("CPU", "validate_hir", "Validate HIR", false),
             b("CPU", "trace_function_references", "Trace function references", false),
             b("CPU", "trace_function_coverage", "Trace function coverage", false),
@@ -268,6 +313,8 @@ object SettingsSchema {
             b("CPU", "collapse_memory_delay_spins", "Collapse memory delay countdowns", true),
             b("CPU", "log_delay_collapse_rejects", "Log delay-collapse rejects", false),
             b("CPU", "log_safepoint_pc", "Record safepoint addresses (wedge diagnosis)", false),
+            b("CPU", "adpf_cpu_performance_hint", "Guest CPU performance hint (ADPF)", true),
+            b("CPU", "jit_warmup_jprof", "JIT warmup profile cache (.jprof)", true),
         )),
 
         SettingsCategory("Logging", listOf(
@@ -300,17 +347,17 @@ object SettingsSchema {
         SettingsCategory("APU", listOf(
             b("APU", "apu_pump_topup", "Audio pump top-up", true),
             i("APU", "volume", "Volume", 100, 0, 100),
-            b("APU", "apu_performance_hint", "Audio performance hint (ADPF)", true),
+            b("APU", "apu_performance_hint", "Audio performance hint (ADPF)", false),
             i("Console", "xmp_default_volume", "XMP default volume", 70, 0, 100),
             b("APU", "ffmpeg_verbose", "FFmpeg verbose", false),
-            i("APU", "apu_max_queued_frames", "Max queued frames", 8, 4, 64),
+            i("APU", "apu_max_queued_frames", "Max queued frames", 12, 4, 64),
             i("APU", "apu_aaudio_buffer_bursts", "Audio buffer depth", 4, 2, 8),
             // 15j: grows after underruns, back to the depth above after quiet stretches.
             b("APU", "apu_aaudio_adaptive_buffer", "Adaptive audio buffer", false),
             b("APU", "enable_xmp", "Enable XMP", true),
             l("APU", "xma_decoder", "XMA decoder", "new",
                 "new" to "new", "old" to "old", "master" to "master", "fake" to "fake"),
-            b("APU", "use_dedicated_xma_thread", "Use dedicated XMA thread", true),
+            b("APU", "use_dedicated_xma_thread", "Use dedicated XMA thread", false),
             l("APU", "apu", "APU backend", "aaudio",
                 "nop" to "nop", "aaudio" to "aaudio", "opensles" to "opensles"),
         )),

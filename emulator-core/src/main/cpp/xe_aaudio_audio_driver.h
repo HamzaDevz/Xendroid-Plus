@@ -10,22 +10,23 @@
 #define XENDROID_XE_AAUDIO_AUDIO_DRIVER_H
 
 #include <atomic>
-#include <vector>
 #include <condition_variable>
+#include <cstdint>
 #include <mutex>
-#include <queue>
-#include <stack>
 #include <thread>
+#include <vector>
 
 #include <aaudio/AAudio.h>
 
 #include "xenia/apu/audio_driver.h"
 #include "xenia/base/cvar.h"
+#include "xenia/base/threading.h"
 #include "xe_audio_block_renderer.h"
 #include "xe_audio_buffer_tuner.h"
+#include "xe_audio_sanity.h"
 
 DECLARE_uint32(apu_aaudio_buffer_bursts);
-#include "xenia/base/threading.h"
+DECLARE_bool(apu_audio_sanity_log);
 
 namespace xe {
 namespace apu {
@@ -43,15 +44,26 @@ class AAudioAudioDriver : public AudioDriver {
   ~AAudioAudioDriver() override;
 
   bool Initialize() override;
-    void Pause() override;
-    void Resume() override;
-    void SetVolume(float volume) override;
+  void Pause() override;
+  void Resume() override;
+  void SetVolume(float volume) override;
   size_t GetQueuedFrameCount() override;
   bool ReportsQueuedFrameCount() const override { return true; }
+  void SetTargetQueueDepth(size_t blocks) override {
+    target_queue_depth_.store(static_cast<uint32_t>(blocks),
+                              std::memory_order_relaxed);
+  }
   void SubmitFrame(float* frame) override;
   void Shutdown() override;
 
  protected:
+  // Power-of-two capacity for the lock-free SPSC guest-block ringbuffer.
+  // AudioSystem bounds in-flight submissions via semaphore_ (apu_max_queued_frames
+  // <= 64), so 128 slots guarantees SubmitFrame and AudioCallback never block
+  // or allocate on the real-time SCHED_FIFO callback thread.
+  static constexpr uint32_t kRingCapacity = 128;
+  static constexpr uint32_t kRingMask = kRingCapacity - 1;
+
   static aaudio_data_callback_result_t AudioCallback(
       AAudioStream* stream,
       void* userdata,
@@ -70,6 +82,18 @@ class AAudioAudioDriver : public AudioDriver {
   bool RestartStream();
   // Performs rebuild requests from the error callback, retrying on failure.
   void RecoveryThreadMain();
+  // Plays `periods` blocks' worth of silence while no output stream is open
+  // (route transitions, a stalled stream): consumes queued blocks and gives
+  // the guest a credit per period, as the callback would, so guest
+  // audio-paced threads do not freeze. Caller holds stream_mutex_ with
+  // stream_initialized_ == false.
+  void DrainWhileDisconnectedLocked(uint32_t periods);
+  // What DrainWhileDisconnectedLocked did since the last rebuild attempt.
+  uint64_t silence_played_ = 0;
+  uint64_t silence_gaps_ = 0;
+  uint64_t silence_granted_ = 0;
+  // Stops and closes the stream, if any; caller holds stream_mutex_.
+  void CloseStreamLocked();
   // 15j: one second's underruns into the adaptive buffer (apu_aaudio_adaptive_buffer).
   void AdaptBuffer(uint32_t fresh_xruns);
 
@@ -77,7 +101,22 @@ class AAudioAudioDriver : public AudioDriver {
 
   AAudioStreamBuilder* builder_ = nullptr;
   AAudioStream* stream_ = nullptr;
+  // Published with release on BuildStream / cleared before close so late error
+  // callbacks from a disconnecting BT stream cannot tear down its replacement.
+  std::atomic<AAudioStream*> active_stream_{nullptr};
   bool stream_initialized_ = false;
+  // The open stream is exclusive (MMAP; read by the callback for
+  // debug.xendroid.aaudio_stall); after one of those stalled, streams are
+  // opened shared first (stream_mutex_).
+  std::atomic<bool> stream_exclusive_{false};
+  bool prefer_shared_ = false;
+  // Between Pause and Resume: no callbacks expected, nothing to pace.
+  std::atomic<bool> paused_{false};
+  // Data callbacks so far, for recovery_thread_'s stall check.
+  std::atomic<uint64_t> callback_seq_{0};
+  // debug.xendroid.aaudio_stall (fault injection, Android): 1 - exclusive
+  // streams stop calling back, 2 - every stream does.
+  std::atomic<uint32_t> inject_stall_{0};
   // Serializes stream lifecycle. The data callback uses its `stream` argument,
   // not stream_, so it never takes this.
   std::mutex stream_mutex_ = {};
@@ -100,9 +139,12 @@ class AAudioAudioDriver : public AudioDriver {
   const uint32_t channel_samples_;
   const uint32_t submit_samples_;
   const uint32_t host_block_samples_;
-  std::queue<float*> frames_queued_ = {};
-  std::stack<float*> frames_unused_ = {};
-  std::mutex frames_mutex_ = {};
+
+  // Pre-allocated contiguous SPSC ringbuffer storage + cacheline-separated
+  // producer/consumer indices (zero mutexes, zero heap allocations in callback).
+  std::vector<float> ring_storage_;
+  alignas(64) std::atomic<uint32_t> ring_write_{0};
+  alignas(64) std::atomic<uint32_t> ring_read_{0};
 
   // Conversion, gain, gap concealment and resampling of the guest blocks
   // (xe_audio_block_renderer.h). Callback thread only.
@@ -117,8 +159,17 @@ class AAudioAudioDriver : public AudioDriver {
   // (a write from Resume's thread could race a callback still running).
   std::atomic<bool> rate_reset_{false};
 
+  // Loudness Guard + post-resume / post-250ms-stall ramp-in state
+  // (ported cleanly from XDroid360 bf84217bb, BSD-3-Clause).
+  std::atomic<bool> fade_request_{false};
+  uint64_t last_callback_ns_ = 0;
+  uint32_t post_stall_ramp_pos_ = 288;
+  float limiter_gain_ = 1.0f;
+  void ApplyLoudnessGuardAndRamp(float* stereo_out, int32_t num_frames,
+                                 uint64_t now_ns);
+
   // The next queued guest block, or nullptr; and one given back once played.
-  // Callback thread only (they take frames_mutex_ for the queues).
+  // Lock-free SPSC operations on ring_write_ / ring_read_.
   const float* NextGuestBlock();
   void ReturnGuestBlock(const float* block);
 
@@ -135,13 +186,12 @@ class AAudioAudioDriver : public AudioDriver {
   // Samples the downmix pushed past full scale.
   std::atomic<uint64_t> stat_clipped_{0};
   std::atomic<uint32_t> stat_rate_milli_{1000};
-  // The callbacks' own time (rendering, the queue's lock), microseconds.
+  // The callbacks' own time (rendering), microseconds.
   std::atomic<uint64_t> stat_callback_us_sum_{0};
   std::atomic<uint32_t> stat_callback_us_max_{0};
   void LogAndResetStats();
   // Adds the stream's new xruns to ae::RunStats(); AAudio counts per stream, so
   // the count seen so far restarts with every rebuild. recovery_thread_ only.
-  // The underruns since the last call, also added to the run's count.
   uint32_t PublishXRuns();
   int32_t xruns_published_ = 0;
   // 15j: the adaptive buffer's depth in bursts, and the frames one burst drains.
@@ -150,10 +200,21 @@ class AAudioAudioDriver : public AudioDriver {
 
   // Per-driver volume (XMP): written by other threads, read by the callback.
   std::atomic<float> driver_volume_{1.0f};
+  std::atomic<uint32_t> target_queue_depth_{4};
+
+  // Callback-owned sanity tracker; published via relaxed atomics to recovery_thread_.
+  xendroid::AudioSanityTracker audio_sanity_;
+  uint32_t sanity_frames_accum_ = 0;
+  std::atomic<uint32_t> sanity_rms_milli_{0};
+  std::atomic<uint32_t> sanity_peak_milli_{0};
+  std::atomic<uint64_t> sanity_silence_ms_{0};
+  std::atomic<uint64_t> sanity_clipped_{0};
+  std::atomic<uint64_t> sanity_nans_{0};
+  std::atomic<bool> sanity_ready_{false};
 };
 
 }  // namespace aaudio
 }  // namespace apu
 }  // namespace xe
 
-#endif //xendroid_XE_AAUDIO_AUDIO_DRIVER_H
+#endif  // XENDROID_XE_AAUDIO_AUDIO_DRIVER_H

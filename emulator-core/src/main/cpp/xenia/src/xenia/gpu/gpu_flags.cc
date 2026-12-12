@@ -52,22 +52,22 @@ DEFINE_bool(guest_display_refresh_cap, true,
             "GPU");
 
 DEFINE_bool(
-    wait_reg_mem_backoff, false,
+    wait_reg_mem_backoff, true,
     "Re-check an unmet PM4_WAIT_REG_MEM condition after short sleeps growing "
     "from 50 us up to the guest-requested poll interval, instead of sleeping "
-    "the whole interval (1 ms or more) before every re-check. Only helps when "
-    "the guest satisfies such waits within a fraction of the interval. "
-    "Measured neutral on Forza Horizon (POCO F7): of ~170 waits per frame "
-    "fewer than one is unmet on the first check, and that one genuinely "
-    "lasts ~7 ms either way (see the GpuFrame wait_reg_mem stats).",
+    "the whole interval (1 ms or more) before every re-check. Helps when the "
+    "guest CPU satisfies waits within a fraction of the interval without "
+    "hurting titles that genuinely wait longer.",
     "GPU");
+UPDATE_from_bool(wait_reg_mem_backoff, 2026, 11, 18, 21, false);
 DEFINE_int32(
-    wait_reg_mem_backoff_max_us, 0,
+    wait_reg_mem_backoff_max_us, 200,
     "With wait_reg_mem_backoff: the longest sleep between the re-checks, in "
     "microseconds (0: up to the guest-requested interval). A short one sees "
     "the guest CPU's write sooner. Read per wait "
     "(debug.xendroid.wrm_max_us on Android).",
     "GPU");
+UPDATE_from_int32(wait_reg_mem_backoff_max_us, 2026, 11, 18, 22, 0);
 
 DEFINE_uint32(
     framerate_limit, 60,
@@ -284,6 +284,13 @@ DEFINE_int32(anisotropic_override, -1,
              "  5 = Force 16x anisotropic filtering",
              "GPU");
 
+DEFINE_int32(
+    gpu_texture_lod_bias, 0,
+    "Global mipmap LOD bias added to computed-LOD texture fetches "
+    "(0 = game default, 1 = one mip smaller / half-res textures, "
+    "2 = quarter-res; clamped to [-2, 4]).",
+    "GPU");
+
 DEFINE_bool(use_fuzzy_alpha_epsilon, false,
             "Use approximate compare for alpha values to prevent flickering on "
             "NVIDIA graphics cards",
@@ -296,4 +303,96 @@ DEFINE_bool(
     "in most games, and honoring them costs a handful of integer ops plus two "
     "multiplies in every gradient texture fetch, which is measurable where "
     "fragment shading is the bottleneck.",
+    "GPU");
+
+DEFINE_bool(
+    alu_round_toward_zero, true,
+    "Round vertex shader ALU sums and products toward zero, with unfused "
+    "multiply-adds and overflow saturating, instead of rounding to nearest "
+    "even. This is what the Xenos does and fixes bad geometry in several "
+    "Volition Engine titles. Pixel shaders keep rounding to nearest, the "
+    "extra instructions per operation are too slow there. Unless the host "
+    "GPU supports the rounding mode, vertex shaders only round results that "
+    "may reach a vertex fetch index, the address register, a memory export "
+    "or a floor, trunc or frc this way.",
+    "GPU");
+
+DEFINE_bool(
+    spirv_rtz_software_emulation, true,
+    "On GPUs without hardware shaderRoundingModeRTZFloat32, emulate Xenos "
+    "round-toward-zero in software (Veltkamp/Dekker) for rounding-sensitive "
+    "vertex shader ALU operations when alu_round_toward_zero is enabled. "
+    "Hosts with hardware RTZ always keep exact hardware rounding regardless "
+    "of this flag. Can be overridden at shader translation time on Android "
+    "via debug.xendroid.rtz_sw_emu (0/1).",
+    "GPU");
+
+DEFINE_bool(
+    vulkan_spirv_structured_forward_cf, false,
+    "Opt-in: translate shaders with forward-only control flow and properly "
+    "nested loops using loop-free guarded forward sections instead of "
+    "program-counter OpSwitch or per-segment dummy loops.",
+    "Vulkan");
+
+DEFINE_bool(
+    vulkan_clamp_7e3_render_targets, false,
+    "Opt-in: clamp Host RT pixel shader color exports targeting 7e3 formats "
+    "(k_2_10_10_10_FLOAT*) via GLSLstd450NClamp to [0, 31.875] RGB / [0, 1] A "
+    "(NaN -> 0), preventing FP16 host targets from propagating Inf/NaN.",
+    "Vulkan");
+
+DEFINE_bool(
+    vulkan_rasterizer_discard_minimal_pass, false,
+    "Opt-in: for non-rasterizing graphics draws (e.g. vertex memexport with "
+    "rasterizer discard), avoid binding unnecessary render targets and use a "
+    "minimal 1x1 renderArea with rasterizerDiscardEnable.",
+    "Vulkan");
+
+DEFINE_bool(
+    vulkan_skip_aniso_without_mipmaps, false,
+    "Opt-in: disable anisotropic filtering on Vulkan samplers whose texture "
+    "has no mipmaps (mip_base_map or maxLod <= minLod), avoiding wasted taps "
+    "and LUT corruption.",
+    "Vulkan");
+
+DEFINE_bool(
+    vulkan_skip_unobservable_draws, true,
+    "Skip guest draws with no observable output (no memexport, no active "
+    "ZPD/VIZ query, zero color write mask, no depth write, and no stencil "
+    "write). Enabled by default after Wave 7 Onda 2 ABBA validation.",
+    "Vulkan");
+
+DEFINE_uint32(
+    vulkan_max_render_passes_per_submission, 1000,
+    "Safety cap on render passes recorded per Vulkan submission (0 disables). "
+    "Splits huge frames at safe draw/resolve boundaries to prevent driver "
+    "command-buffer ENOMEM/hangs on mobile GPUs.",
+    "Vulkan");
+
+DEFINE_uint32(
+    vulkan_texture_cache_budget_mb, 0,
+    "Opt-in hard byte budget in megabytes for Vulkan texture cache LRU "
+    "eviction (0 disables and keeps soft/hard default limits).",
+    "Vulkan");
+
+DEFINE_bool(
+    texture_point_snap, false,
+    "Snap normalized point sampled 2D texture coordinates to texel centers. "
+    "Fixes texture seams in titles that use virtual textures, e.g. idTech 5, "
+    "but may cause rendering issues in other titles.",
+    "GPU");
+
+DEFINE_bool(
+    force_depth_clamp, false,
+    "Force depth clamping instead of near/far depth clipping when supported "
+    "by the host GPU, working around missing skyboxes or clipped viewmodels "
+    "in titles that push geometry slightly outside [0, 1] depth.",
+    "GPU");
+
+DEFINE_bool(
+    spirv_bounds_check_float_constants, true,
+    "Bounds-check dynamically indexed float constant UBO loads (a0/aL) in "
+    "SPIR-V against constant_register_map().float_count, clamping OOB accesses "
+    "to index 0 and selecting vec4(0.0) to match Xenos/D3D12 CBV semantics "
+    "(fixes WWE 2K15 #174). Kill-switch for A/B shader diagnostics.",
     "GPU");

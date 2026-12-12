@@ -22,7 +22,12 @@
 
 // Records the guest pages any memexport draw wrote so geometry draws consuming
 // that output route to the host-imported buffer. Marking rounds outward.
-void MarkMemexportPagesWritten(uint32_t base_bytes, uint32_t size_bytes) {
+// When `awaited` is false (e.g. vertex-only memexport with
+// memexport_await_vertex_exports=false, has207/xenia-edge a7c39fa7d9), written
+// pages are still recorded for GPU-side routing/coherency, without arming CPU
+// fence/interrupt stalls.
+void MarkMemexportPagesWritten(uint32_t base_bytes, uint32_t size_bytes,
+                               bool awaited = true) {
   if (!size_bytes || base_bytes >= SharedMemory::kBufferSize) {
     return;
   }
@@ -32,9 +37,14 @@ void MarkMemexportPagesWritten(uint32_t base_bytes, uint32_t size_bytes) {
   for (uint32_t page = first_page; page <= last_page; ++page) {
     memexport_written_pages_[page >> 6] |= uint64_t(1) << (page & 63);
   }
+  const uint64_t submission = GetCurrentSubmission();
   any_memexport_pages_written_ = true;
-  memexport_await_pending_ = true;
-  memexport_last_submission_ = GetCurrentSubmission();
+  memexport_last_submission_ = submission;
+  if (awaited) {
+    memexport_await_pending_ = true;
+    memexport_fence_pending_ = true;
+    memexport_awaited_submission_ = submission;
+  }
   memexport_written_page_min_ =
       std::min(memexport_written_page_min_, first_page);
   memexport_written_page_max_ =
@@ -52,12 +62,17 @@ void AwaitMemexportForFence(const char* reason) {
   if (!memexport_await_pending_ && !memexport_readbacks_pending_) {
     return;
   }
+  const uint64_t submission =
+      memexport_readbacks_pending_
+          ? std::max(memexport_awaited_submission_, memexport_last_submission_)
+          : memexport_awaited_submission_;
   memexport_await_pending_ = false;
-  // Only as far as the last export, which is submitted first if it is still
-  // only recorded: its submission ends with what makes the output visible, and
-  // the readbacks of all exports are applied once it completes.
+  memexport_fence_pending_ = false;
+  // Only as far as the last awaited export, which is submitted first if it is
+  // still only recorded: its submission ends with what makes the output
+  // visible, and the readbacks of all exports are applied once it completes.
   memexport_await_reason_ = reason;
-  AwaitMemexportSubmission(memexport_last_submission_);
+  AwaitMemexportSubmission(submission);
   memexport_await_reason_ = nullptr;
 }
 
@@ -71,7 +86,12 @@ void AwaitMemexportForCoherency(uint32_t base_bytes, uint32_t size_bytes) {
        !IsMemexportRange(base_bytes, size_bytes))) {
     return;
   }
+  const uint64_t submission =
+      memexport_readbacks_pending_
+          ? std::max(memexport_awaited_submission_, memexport_last_submission_)
+          : memexport_awaited_submission_;
   memexport_await_pending_ = false;
+  memexport_fence_pending_ = false;
   // With the range for the memexport log (debug.xendroid.memexport_log).
   static thread_local char coherency_reason[] = "coherency 00000000+00000000";
   for (uint32_t i = 0; i < 8; ++i) {
@@ -81,7 +101,7 @@ void AwaitMemexportForCoherency(uint32_t base_bytes, uint32_t size_bytes) {
         "0123456789ABCDEF"[(size_bytes >> (28 - 4 * i)) & 0xF];
   }
   memexport_await_reason_ = coherency_reason;
-  AwaitMemexportSubmission(memexport_last_submission_);
+  AwaitMemexportSubmission(submission);
   memexport_await_reason_ = nullptr;
 }
 
@@ -97,6 +117,7 @@ bool AwaitMemexportReadbacks(const char* reason) {
     return false;
   }
   memexport_await_pending_ = false;
+  memexport_fence_pending_ = false;
   memexport_await_reason_ = reason;
   const bool awaited = AwaitMemexportSubmission(memexport_last_submission_);
   memexport_await_reason_ = nullptr;
@@ -173,8 +194,10 @@ void ResetMemexportPages() {
   memexport_written_pages_.fill(0);
   any_memexport_pages_written_ = false;
   memexport_await_pending_ = false;
+  memexport_fence_pending_ = false;
   memexport_readbacks_pending_ = false;
   memexport_last_submission_ = 0;
+  memexport_awaited_submission_ = 0;
   memexport_written_page_min_ = kMemexportPageCount;
   memexport_written_page_max_ = 0;
 }
@@ -187,12 +210,19 @@ std::array<uint64_t, kMemexportPageCount / 64> memexport_written_pages_{};
 bool any_memexport_pages_written_ = false;
 // Export output has been recorded but not yet awaited for the guest to read.
 bool memexport_await_pending_ = false;
+// Export output has been recorded and not yet paired with a held guest fence /
+// interrupt signal (31a696a9a + 409ca81a3).
+bool memexport_fence_pending_ = false;
 // Export output the backend copies to guest memory once the submissions of all
 // of it complete (Vulkan's memexport_readback_deferred) is still pending,
 // wherever it went.
 bool memexport_readbacks_pending_ = false;
-// Submission the last export draw was recorded in, which the waits above await.
+// Submission the last export draw was recorded in (including deferred readback
+// snapshots).
 uint64_t memexport_last_submission_ = 0;
+// Submission of the last export draw eligible for fence/interrupt/coherency
+// awaiting (has207/xenia-edge a7c39fa7d9).
+uint64_t memexport_awaited_submission_ = 0;
 // What the GPU is being awaited for above, while it is (for the backend's
 // debug.xendroid.memexport_log).
 const char* memexport_await_reason_ = nullptr;

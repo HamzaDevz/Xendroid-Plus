@@ -1,5 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="menu_t_zerofg">ZeroFG</string>
+    <string name="menu_zerofg_reallyzero">Ligado</string>
+    <string name="menu_zerofg_zero">Ligado</string>
+    <string name="menu_zerofg_active">Saída ZeroFG ativa · solicitado %1$s</string>
+    <string name="menu_zerofg_requested">ZeroFG %1$s · solicitado</string>
+    <string name="hud_zerofg_requested">solicitado %1$s</string>
+    <string name="hud_zerofg_output_active">saída ativa</string>
+    <string name="hud_zerofg_waiting">aguardando saída</string>
+    <string name="hud_zerofg_output_rate">%1$s saídas/s</string>
     <string name="app_name">Xendroid+</string>
 
     <!-- U02: menu em jogo. Mesmos nomes e marcadores (%1$s, %1$d…) do values/strings.xml. -->
@@ -208,7 +217,7 @@
     <string name="lib_compress">Comprimir para .zar</string>
     <string name="lib_shortcut">Criar atalho</string>
     <string name="lib_compress_title">Comprimir para .zar?</string>
-    <string name="lib_compress_text">Isto empacota o disco num .zar menor. O .iso original fica intacto até o .zar ser criado e verificado, e você é consultado antes de ele ser apagado. O jogo continua na biblioteca.</string>
+    <string name="lib_compress_text">Isto empacota o disco, a pasta ou o pacote num .zar menor. Os arquivos originais ficam intactos até o .zar ser criado e verificado, e você é consultado antes de um .iso ser apagado. O jogo continua na biblioteca.</string>
     <string name="lib_compress_action">Comprimir</string>
     <string name="lib_compress_progress">%1$d%%  ·  isso pode demorar.</string>
     <string name="lib_may_take_while">Isso pode demorar.</string>
@@ -360,7 +369,7 @@
     <string name="set_cat_content">Conteúdo</string>
     <string name="set_cat_general">Geral</string>
     <string name="set_fps_unlimited">Sem limite</string>
-    <string name="set_driver_unavailable">Indisponível: drivers personalizados só carregam em GPUs Adreno (Qualcomm KGSL), e este telefone não tem. Os jogos rodam no driver do sistema.</string>
+    <string name="set_driver_unavailable">Indisponível: drivers personalizados só carregam em GPUs Adreno, Mali ou Xclipse, e este telefone não tem. Os jogos rodam no driver do sistema.</string>
     <string name="set_contract_action">Ação · não muda a configuração da emulação</string>
     <string name="set_contract_global">Salvo para todos os jogos · vale na próxima abertura de um jogo</string>
     <string name="set_contract_game">Salvo para este jogo · vale na próxima abertura dele</string>
@@ -632,7 +641,7 @@
     <string name="pt_not_removed">Não removido: %1$s</string>
     <string name="pt_yours">seu: %1$s</string>
     <string name="pt_load_failed">Não deu para carregar os patches</string>
-    <string name="ct_intro">Aperte todos os botões e mova todos os analógicos. O que você aperta aqui não chega a nenhum jogo. Segure B por um segundo, ou use Voltar, para sair.</string>
+    <string name="ct_intro">Aperte todos os botões e mova todos os analógicos. O que você aperta aqui não chega a nenhum jogo. Segure B por um segundo, ou use Voltar, para sair. Num jogo, os controles pegam os jogadores na ordem do primeiro botão apertado.</string>
     <string name="ct_none">Nenhum controle conectado. Pareie um por Bluetooth ou ligue pelo cabo.</string>
     <string name="ct_connections">Conexões</string>
     <string name="ct_src_gamepad">gamepad</string>
@@ -648,6 +657,7 @@
     <string name="ct_rumble_default">padrão (menu do jogo)</string>
     <string name="ct_vibrate">Vibrar 0,3 s</string>
     <string name="ct_no_motor">O Android não informa motor de vibração</string>
+    <string name="ct_system_motor_fallback">Este controle não tem motor; usando o motor de vibração do aparelho para o Jogador 1.</string>
     <string name="rumble_off">Desligada</string>
     <string name="rumble_low">Baixa</string>
     <string name="rumble_medium">Média</string>
@@ -753,6 +763,8 @@
     <string name="host_already_running">Um jogo já está rodando. Saia dele (Voltar → Sair do jogo) antes de abrir outro.</string>
     <string name="host_launch_failed">O jogo não pôde iniciar</string>
     <string name="host_core_failed">O núcleo do emulador não iniciou: %1$s</string>
+    <string name="host_core_failed_graphics_system">O driver da GPU do celular não iniciou o Vulkan, então o jogo não tem com o que desenhar.</string>
+    <string name="host_core_failed_graphics">O driver da GPU não iniciou o Vulkan, então o jogo não tem com o que desenhar. Um driver customizado pode não ter suporte à GPU deste celular.</string>
     <string name="host_wait_config_save">Espere a configuração terminar de ser salva</string>
     <string name="host_phone_wait">Os telefones como controle podem ser ligados quando o jogo estiver rodando</string>
     <string name="host_cache_not_removed">Não deu para remover o cache de shaders</string>
@@ -912,6 +924,7 @@
     <string name="tv_on">TV · %1$s · %2$s Hz</string>
     <string name="ct_plays_as">Num jogo aberto agora: P%1$d</string>
     <string name="ct_no_slot">Num jogo aberto agora: sem jogador livre (P1–P4 ocupados)</string>
+    <string name="ct_plays_on_press">Próximo jogador livre ao apertar</string>
     <string name="ge_camera_speed">Velocidade da câmera por toque: %1$d%%</string>
     <string name="ge_camera_area">Área da câmera por toque: %1$d%% da tela, à direita</string>
     <string name="lib_last_profile">Jogado por último como %1$s</string>
@@ -1339,4 +1352,16 @@
     <string name="drv_from">De %1$s</string>
     <string name="menu_color_vivid">Vívido (falso HDR)</string>
     <string name="ge_group">Grupo</string>
+    <string name="pt_aspect_btn">20:9 / 21:9</string>
+    <string name="pt_aspect_title">Assistente ultrawide</string>
+    <string name="pt_aspect_desc">Gera um .patch.toml de usuário para telas modernas 19,5:9, 20:9 ou 21:9 a partir de um patch widescreen existente ou de um endereço float32 conhecido.</string>
+    <string name="pt_aspect_screen">Esta tela</string>
+    <string name="pt_aspect_addr_label">Endereço float32 opcional (se não houver patch 16:9)</string>
+    <string name="pt_aspect_create">Criar patch</string>
+    <string name="pt_aspect_no_template">Nenhum patch widescreen 16:9 encontrado para este jogo; informe um endereço float32 na memória do jogo (ex.: 0x82012340).</string>
+    <string name="pt_search_hint">Buscar patches, autores ou descrições</string>
+    <string name="pt_search_empty">Nenhum patch corresponde a este filtro.</string>
+    <string name="pt_filter_enabled">Ativados</string>
+    <string name="pt_filter_widescreen">Widescreen</string>
+    <string name="pc_bt_allow">Permitir dispositivos Bluetooth</string>
 </resources>

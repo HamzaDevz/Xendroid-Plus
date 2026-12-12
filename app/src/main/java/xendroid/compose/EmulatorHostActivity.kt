@@ -3,6 +3,7 @@ package xendroid.compose
 import android.content.Intent
 import android.content.ClipData
 import android.annotation.SuppressLint
+import androidx.annotation.RequiresApi
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
@@ -27,6 +28,8 @@ import xendroid.compose.core.EmuProcessLink
 import xendroid.compose.core.EmulatorRuntime
 import xendroid.compose.core.FrontendLaunch
 import xendroid.compose.core.EmulatorSession
+import xendroid.compose.core.XsavStatus
+import xendroid.compose.core.ZeroFgMode
 import xendroid.compose.core.ScreenBrightnessSampler
 import xendroid.compose.core.SessionLogs
 import xendroid.compose.core.HudMetric
@@ -37,9 +40,10 @@ import xendroid.compose.core.GyroCamera
 import xendroid.compose.core.refreshChoices
 import xendroid.compose.core.selectRefresh
 import xendroid.compose.core.sustainedPerformance
+import xendroid.compose.core.DualScreenDashboard
 import xendroid.compose.core.ExternalGameDisplay
+import xendroid.compose.core.GlitchRecorder
 import xendroid.compose.core.PresenterPerformanceHints
-import kotlin.math.abs
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.firstOrNull
@@ -94,6 +98,19 @@ import xendroid.compose.ui.ingame.MenuValue
 import xendroid.compose.ui.ingame.RowKind
 import xendroid.compose.ui.ingame.InGameMenuState
 import xendroid.compose.ui.ingame.InGamePage
+import xendroid.compose.ui.ingame.SaveStatesOverlay
+import xendroid.compose.ui.ingame.formatMenuDriverStat
+import xendroid.compose.savestate.MetadataReader
+import xendroid.compose.savestate.SaveStateBanner
+import xendroid.compose.savestate.SaveStateBusyKind
+import xendroid.compose.savestate.SaveStateBusyOp
+import xendroid.compose.savestate.SaveStateOpKind
+import xendroid.compose.savestate.SaveStateOpStatus
+import xendroid.compose.savestate.SaveStateRepository
+import xendroid.compose.savestate.SaveStateStatusMapper
+import xendroid.compose.savestate.SaveStatesUiState
+import xendroid.compose.savestate.SurfaceThumbnailCapturer
+import xendroid.compose.savestate.XsavSlotMetadata
 import xendroid.compose.ui.theme.xendroidTheme
 import xendroid.compose.gamepad.GamepadConfigDto
 import xendroid.compose.gamepad.GamepadController
@@ -109,6 +126,7 @@ import xendroid.compose.settings.InGameConfigRepository
 import xendroid.compose.settings.InGameChanges
 import xendroid.compose.settings.InGameChangesStore
 import xendroid.compose.settings.InGamePrefs
+import xendroid.compose.settings.ProfileBootGuard
 
 /**
  * The :emu emulator host (separate process; see manifest). Reads game_uri from the Intent,
@@ -128,9 +146,11 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
         private const val TOUCH_KEY = "HID|show_touch_overlay"
         private const val VOLUME_KEY = "APU|volume"
         private const val IMAGE_LIVE = "image"
-        private val MENU_CONFIG_KEYS = listOf(FPS_KEY, SCALING_KEY, AA_KEY, CAS_KEY, DITHER_KEY, TOUCH_KEY, VOLUME_KEY) +
+        private const val ZEROFG_KEY = "Vulkan|zerofg_mode"
+        private val MENU_CONFIG_KEYS = listOf(FPS_KEY, SCALING_KEY, AA_KEY, CAS_KEY, DITHER_KEY, TOUCH_KEY, VOLUME_KEY, ZEROFG_KEY) +
             xendroid.compose.core.GpuLiveOption.entries.map { it.key }
-        private val FPS_CHOICES = listOf(0, 30, 45, 60, 90, 120)
+        // 15: a source for the generator's x4 tests (15 -> 60 at x4); 20 and 40 came with upstream #140.
+        private val FPS_CHOICES = listOf(0, 15, 20, 30, 40, 45, 60, 90, 120)
         private val HUD_DETAILS = listOf(xendroid.compose.core.HudDetail.COMPACT, xendroid.compose.core.HudDetail.FULL,
             xendroid.compose.core.HudDetail.PANEL)
         private const val HUD_SCALE_SPAN = xendroid.compose.core.HudPlacements.MAX_SCALE - xendroid.compose.core.HudPlacements.MIN_SCALE
@@ -141,6 +161,7 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
         /** 15e: shown while the game starts; a path to one of this app's own cover files. */
         const val EXTRA_GAME_NAME = "game_name"
         const val EXTRA_GAME_ART = "game_art"
+        const val EXTRA_TITLE_ID = "title_id"
         /** 15e: "Try again" asks the main process to start the game again in a new :emu. */
         const val ACTION_RELAUNCH_GAME = "xendroid.intent.action.RELAUNCH_GAME"
         /** R4 "Start with…": command-line cvars for this launch only, honoured with this app's
@@ -150,7 +171,7 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
         /** The extras a relaunch carries over (the game, its discs, what the loading screen shows,
          *  the options of this launch). */
         val RELAUNCH_EXTRAS = listOf(EXTRA_GAME_URI, EXTRA_DISC_LABELS, EXTRA_DISC_PATHS, EXTRA_GAME_NAME, EXTRA_GAME_ART,
-            EXTRA_LAUNCH_ARGS, EXTRA_LAUNCH_TOKEN)
+            EXTRA_TITLE_ID, EXTRA_LAUNCH_ARGS, EXTRA_LAUNCH_TOKEN)
 
         private const val KC_DPAD_LEFT = 0
         private const val KC_DPAD_UP = 1
@@ -164,8 +185,6 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
         private const val KC_START = 9
         private const val KC_SHOULDER_L = 10
         private const val KC_SHOULDER_R = 11
-        private const val KC_TRIGGER_L = 14
-        private const val KC_TRIGGER_R = 15
         private const val KC_LTHUMB_LEFT = 16
         private const val KC_LTHUMB_UP = 17
         private const val KC_LTHUMB_RIGHT = 18
@@ -186,6 +205,12 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
     }
 
     private val session = EmulatorSession()
+    private val zeroFgMode = mutableStateOf(ZeroFgMode.OFF)
+    /** MFG (internal test branch): the multiplier ceiling shown under the mode; the presenter takes it at its next reanchor. */
+    private val zeroFgMultiplier = mutableIntStateOf(2)
+    private val zeroFgDisplayVote = xendroid.compose.core.ZeroFgDisplayVote()
+    private var zeroFgSurfaceGeneration = 0
+    private val zeroFgActive = mutableStateOf(false)
     /** Durable record of this guest run (sessions/SessionRunStore); null if unavailable. */
     @Volatile private var runId: String? = null
     private var lastRunHeartbeatMs = 0L
@@ -199,6 +224,16 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
     private var lastThermalStatus = -1
     /** 15j: warns before the phone throttles for heat (advisory: it never changes a setting). */
     private val thermalWatch = xendroid.compose.core.ThermalWatch()
+    /** Per-game boot guard that automatically rolls back broken overrides after a failed boot. */
+    private val profileBootGuard by lazy {
+        ProfileBootGuard(java.io.File(Application.get_internal_data_dir(), ProfileBootGuard.FILE_NAME))
+    }
+    @Volatile private var bootGuardTitleId: String? = null
+    private var bootGuardRollbackNotice: String? = null
+    /** Android 16 (API 36+) SystemHealthManager CPU/GPU headroom reader (no-op below API 36). */
+    private val systemHeadroomReader by lazy {
+        xendroid.compose.core.SystemHeadroomReader.forContext(applicationContext)
+    }
     private var thermalNoticeAt = Long.MIN_VALUE
     private var thermalTick = 0
     /** 15n: the last thermal headroom read (null where the device has none). */
@@ -212,7 +247,7 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
     private val bootStatus = mutableStateOf<xendroid.compose.ui.ingame.BootStatus?>(
         xendroid.compose.ui.ingame.BootStatus(xendroid.compose.ui.ingame.BootStatus.Stage.EMULATOR))
     /** U09: Cancel was pressed on the label; the start sequence stops at its next step. */
-    private var bootCancelled = false
+    @Volatile private var bootCancelled = false
     /** 15e: the loading screen's picture and name (from the library, or the title's cover once known). */
     private val loadingArt = mutableStateOf<java.io.File?>(null)
     private var loadingName: String? = null
@@ -234,8 +269,11 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
     }
     /** Device id -> descriptor of each known controller (a removed device can no longer be asked). */
     private val controllerKeys = mutableMapOf<Int, String>()
-    /** I04/U08: guest rumble on physical controllers only (never the phone): each controller's own
-     *  intensity (set in Test controllers), else the default the in-game menu changes. */
+    /** #76: controllers that played with every player taken; they play as P1, as before. */
+    private val withoutSlot = HashSet<String>()
+    /** I04/U08: guest rumble on physical controllers (with optional P1 device-motor fallback for
+     *  handhelds whose built-in controls expose no InputDevice vibrator): each controller's own
+     *  intensity (set in Test controllers / Controls), else the default the in-game menu changes. */
     private val rumbleSettings by lazy {
         mutableStateOf(xendroid.compose.gamepad.RumbleSettings.decode(
             getSharedPreferences(xendroid.compose.gamepad.RumbleSettings.PREFS, MODE_PRIVATE)
@@ -244,6 +282,10 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
                 .getString(xendroid.compose.gamepad.RumbleSettings.DEVICES_KEY, null)))
     }
     private val rumbleAmplitudes = mutableMapOf<Int, Int>()
+    /** System motor used only as P1 fallback (separate from [vibrator] used for touch haptics). */
+    private val systemVibrator by lazy { xendroid.compose.ui.controls.InputDevices.systemVibrator(applicationContext) }
+    private var deviceVibratorFallback = true
+    private var systemRumbleAmplitude = 0
 
     /**
      * I06–I09: other phones on the LAN as P2–P4. Off at every boot; the in-game menu turns it
@@ -264,6 +306,19 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
                 onEvent = { message -> mainHandler.post { recordEvent("companion", message) } })
         },
         onChange = { mainHandler.post { refreshPhoneControllers() } },
+        newBluetoothHost = {
+            xendroid.compose.companion.CompanionHost(
+                streamServer = xendroid.compose.companion.CompanionBluetooth.openServer(applicationContext),
+                claimSlot = { key, _ ->
+                    controllerSlots.connectRemote(key)?.also { session.setSlotConnected(it, true, "BT Phone P${it + 1}") }
+                },
+                releaseSlot = { key, slot ->
+                    if (controllerSlots.disconnect(key) != null) session.setSlotConnected(slot, false, "BT Phone P${slot + 1}")
+                },
+                onInput = { slot, change -> session.keyEventSlot(slot, change.key, change.pressed, change.value) },
+                onEvent = { message -> mainHandler.post { recordEvent("companion", message) } },
+            )
+        },
     )
     /** Null until the first refresh (resources are not ready while the activity is constructed). */
     private val phoneControllersLabel = mutableStateOf<String?>(null)
@@ -272,6 +327,7 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
 
     /** Menu texts; on, off and failures also go to the run's timeline (never the address or code). */
     private fun refreshPhoneControllers() {
+        wakeFastTick()
         phoneControllersLabel.value = xendroid.compose.ui.ingame.phoneControllersLabel(this, phoneControllers.status)
         phoneControllersDetails.value = xendroid.compose.ui.ingame.phoneControllersDetails(this, phoneControllers.status)
         val status = when (val s = phoneControllers.status) {
@@ -286,50 +342,125 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
         }
     }
 
-    /** Plays each slot's guest rumble on the controller holding it; called every 50 ms while the game runs. */
+    /** Plays each slot's guest rumble on the controller holding it (or P1's system fallback); called every 50 ms while the game runs. */
     private fun driveRumble(state: LongArray) {
+        var systemDriven = false
+        val sysVibrator = systemVibrator
+        val activeDeviceIds = HashSet<Int>(controllerSlots.players.size)
         controllerSlots.players.forEachIndexed { slot, key ->
             val deviceId = key?.let { k -> controllerKeys.entries.firstOrNull { it.value == k }?.key } ?: return@forEachIndexed
-            val amplitude = xendroid.compose.gamepad.rumbleAmplitude(state.getOrElse(slot) { 0L }, rumbleSettings.value.forDevice(key))
-            val vibrator = controllerVibrator(deviceId) ?: return@forEachIndexed
-            if (amplitude > 0) {
-                // Short overlapping shots: stops by itself if this loop does.
-                vibrator.vibrate(VibrationEffect.createOneShot(100, amplitude))
-            } else if ((rumbleAmplitudes[deviceId] ?: 0) > 0) {
-                vibrator.cancel()
+            activeDeviceIds.add(deviceId)
+            val padVibrator = controllerVibrator(deviceId)
+            val source = xendroid.compose.gamepad.resolveVibratorSource(
+                slot = slot,
+                deviceHasVibrator = padVibrator != null,
+                systemHasVibrator = sysVibrator != null,
+                fallbackEnabled = deviceVibratorFallback,
+            )
+            val targetVibrator = when (source) {
+                xendroid.compose.gamepad.VibratorSource.CONTROLLER -> padVibrator
+                xendroid.compose.gamepad.VibratorSource.SYSTEM_FALLBACK -> sysVibrator
+                xendroid.compose.gamepad.VibratorSource.NONE -> null
             }
-            rumbleAmplitudes[deviceId] = amplitude
+            val previousAmplitude = when (source) {
+                xendroid.compose.gamepad.VibratorSource.SYSTEM_FALLBACK -> systemRumbleAmplitude
+                else -> rumbleAmplitudes[deviceId] ?: 0
+            }
+            val hasAmplitudeControl = targetVibrator?.let { runCatching { it.hasAmplitudeControl() }.getOrDefault(false) } ?: false
+            val dispatch = xendroid.compose.gamepad.planRumbleShot(
+                source = source,
+                rawMotors = state.getOrElse(slot) { 0L },
+                intensity = rumbleSettings.value.forDevice(key),
+                previousAmplitude = previousAmplitude,
+                hasAmplitudeControl = hasAmplitudeControl,
+            )
+            when (source) {
+                xendroid.compose.gamepad.VibratorSource.CONTROLLER -> {
+                    when (dispatch.action) {
+                        xendroid.compose.gamepad.RumbleAction.VIBRATE -> {
+                            if (targetVibrator != null) {
+                                // Short overlapping shots: stops by itself if this loop does.
+                                xendroid.compose.ui.controls.InputDevices.vibrateEffect(targetVibrator, 100L, dispatch.effectAmplitude)
+                            }
+                        }
+                        xendroid.compose.gamepad.RumbleAction.CANCEL -> runCatching { targetVibrator?.cancel() }
+                        xendroid.compose.gamepad.RumbleAction.NONE -> Unit
+                    }
+                    rumbleAmplitudes[deviceId] = dispatch.trackedAmplitude
+                }
+                xendroid.compose.gamepad.VibratorSource.SYSTEM_FALLBACK -> {
+                    systemDriven = true
+                    rumbleAmplitudes.remove(deviceId)
+                    when (dispatch.action) {
+                        xendroid.compose.gamepad.RumbleAction.VIBRATE -> {
+                            if (targetVibrator != null) {
+                                // Short overlapping shots: stops by itself if this loop does.
+                                xendroid.compose.ui.controls.InputDevices.vibrateEffect(targetVibrator, 100L, dispatch.effectAmplitude)
+                            }
+                        }
+                        xendroid.compose.gamepad.RumbleAction.CANCEL -> runCatching { targetVibrator?.cancel() }
+                        xendroid.compose.gamepad.RumbleAction.NONE -> Unit
+                    }
+                    systemRumbleAmplitude = dispatch.trackedAmplitude
+                }
+                xendroid.compose.gamepad.VibratorSource.NONE -> {
+                    if (dispatch.action == xendroid.compose.gamepad.RumbleAction.CANCEL) {
+                        runCatching { padVibrator?.cancel() }
+                    }
+                    rumbleAmplitudes[deviceId] = 0
+                }
+            }
+        }
+        rumbleAmplitudes.keys.toList().forEach { id ->
+            if (id !in activeDeviceIds) {
+                if ((rumbleAmplitudes[id] ?: 0) > 0) runCatching { controllerVibrator(id)?.cancel() }
+                rumbleAmplitudes.remove(id)
+            }
+        }
+        if (!systemDriven && systemRumbleAmplitude > 0) {
+            runCatching { sysVibrator?.cancel() }
+            systemRumbleAmplitude = 0
         }
     }
 
     private fun stopRumble() {
-        rumbleAmplitudes.keys.toList().forEach { id -> if ((rumbleAmplitudes[id] ?: 0) > 0) controllerVibrator(id)?.cancel() }
+        rumbleAmplitudes.keys.toList().forEach { id ->
+            if ((rumbleAmplitudes[id] ?: 0) > 0) runCatching { controllerVibrator(id)?.cancel() }
+        }
         rumbleAmplitudes.clear()
+        if (systemRumbleAmplitude > 0) {
+            runCatching { systemVibrator?.cancel() }
+            systemRumbleAmplitude = 0
+        }
     }
 
-    private fun controllerVibrator(deviceId: Int): Vibrator? {
-        val device = InputDevice.getDevice(deviceId) ?: return null
-        val vibrator = if (Build.VERSION.SDK_INT >= 31) device.vibratorManager.defaultVibrator
-        else @Suppress("DEPRECATION") device.vibrator
-        return vibrator.takeIf { it.hasVibrator() }
-    }
+    private fun controllerVibrator(deviceId: Int): Vibrator? =
+        InputDevice.getDevice(deviceId)?.let { xendroid.compose.ui.controls.InputDevices.controllerVibrator(it) }
     private val thermalListener = android.os.PowerManager.OnThermalStatusChangedListener { noteThermal(it) }
     private val inputDeviceListener = object : android.hardware.input.InputManager.InputDeviceListener {
         override fun onInputDeviceAdded(deviceId: Int) = noteController(deviceId, "connected")
         override fun onInputDeviceRemoved(deviceId: Int) {
+            triggerKeys.deviceRemoved(deviceId)
+            rumbleAmplitudes.remove(deviceId)
             controllers.remove(deviceId)?.let { recordEvent("controller", "disconnected ($it)", flush = true) }
             if (deviceId == touchHiddenBy) touchControlsBack("the controller disconnected")
             // Release only what the lost controller held (I04); its player slot frees up.
             controllerKeys.remove(deviceId)?.let { key ->
+                withoutSlot.remove(key)
                 controllerSlots.disconnect(key)?.let { slot ->
-                    if (slot == 0) releaseGuestInput() else {
+                    if (slot == 0) {
+                        // Also stops any active P1 system-fallback rumble via stopRumble().
+                        releaseGuestInput()
+                    } else {
                         slotInput.release(slot)
                         session.setSlotConnected(slot, false, "Controller ${slot + 1}")
                     }
                 }
             }
         }
-        override fun onInputDeviceChanged(deviceId: Int) {}
+        override fun onInputDeviceChanged(deviceId: Int) {
+            triggerKeys.deviceRemoved(deviceId)
+        }
     }
     /** Set when the launch failed visibly, so the run is recorded as FAILED. */
     private var launchFailure: String? = null
@@ -341,6 +472,15 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
     private var surfaceView: SurfaceView? = null
     private var surfaceAvailable = false
     private var externalDisplay: ExternalGameDisplay? = null
+    private var dualScreenDashboard: DualScreenDashboard? = null
+    private val secondaryDashboardEnabled = mutableStateOf(false)
+    private val menuClock = mutableStateOf("")
+    private var leftStickOuterDeadzone = 0f
+    private var rightStickOuterDeadzone = 0f
+    private fun currentClockText(): String =
+        android.text.format.DateFormat.getTimeFormat(this).format(java.util.Date())
+    private val glitchRecorder = GlitchRecorder()
+    private val glitchChord = GlitchRecorder.ChordDetector()
     /** Null until the TV output reports (it starts on the phone). */
     private val externalDisplayLabel = mutableStateOf<String?>(null)
     /** 15h: the TV margin (overscan), percent of the screen per side. */
@@ -354,8 +494,21 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
     private val scalingEffect = mutableIntStateOf(-1)
     /** The Image options tried from the in-game menu (each -1: the game's Settings value). */
     private val imageTuning = mutableStateOf(xendroid.compose.core.ImageTuning())
-    private val performanceHints by lazy { PresenterPerformanceHints(applicationContext) }
+    private val performanceHints by lazy {
+        PresenterPerformanceHints(applicationContext) { targetNs -> session.setPresenterAdpfTarget(targetNs) }
+    }
     private val performanceHintsLabel = mutableStateOf("Presenter ADPF · Off")
+    private val fastTickWake = kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.CONFLATED)
+    private fun wakeFastTick() { fastTickWake.trySend(Unit) }
+
+    private fun syncPerformanceHints() {
+        performanceHints.update(
+            session.presenterWork(),
+            PresenterPerformanceHints.targetDurationNs(session.fpsLimit(), currentOutputHz()),
+            foregroundState.value && !menuState.value.open && !session.isPaused(),
+        )
+        performanceHintsLabel.value = performanceHints.status
+    }
     private var started = false
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -426,8 +579,25 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
     /** The touch layout's "Hide while a controller plays P1", read outside composition. */
     private var hideTouchWithController = true
     private val menuState = mutableStateOf(InGameMenuState())
+    private val menuPadNav = mutableStateOf(false)
     private val menuPaused = mutableStateOf(false)
     private val editorOpen = mutableStateOf(false)
+    private val keymapOpen = mutableStateOf(false)
+    private val saveStatesOpen = mutableStateOf(false)
+    private val saveStatesState = mutableStateOf(SaveStatesUiState())
+    private var saveStatesColumns = 3
+    private var saveStatesHatDirection = 4
+    private val saveStatesGridRepeat = xendroid.compose.gamepad.NavRepeat()
+    private val saveStateRepository by lazy {
+        SaveStateRepository(
+            storageRoot = java.io.File(Utils.get_storage_root_path()),
+            metadataReader = MetadataReader { file ->
+                session.readSaveMetadata(file.absolutePath)?.toSlotMetadata()
+            },
+        )
+    }
+    private val hostToast = xendroid.compose.ui.design.XdToastState()
+    private val hostKeymapVm by lazy { xendroid.compose.ui.keymap.KeymapViewModel(KeymapStore(applicationContext)) }
     private val menuLogSessions = mutableStateOf<List<SessionLogs.Session>>(emptyList())
     private val presentationState = mutableStateOf(PresentationState())
     private val fgGovernor = xendroid.compose.core.FrameGenerationGovernor()
@@ -490,10 +660,21 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
         gyroAim.value = options.gyroAim
         gyroSensitivity.intValue = options.gyroSensitivity.ordinal
         gyroCamera.sensitivity = options.gyroSensitivity.scale
+        leftStickOuterDeadzone = xendroid.compose.gamepad.StickRange.sanitizeOuterDeadzone(options.leftStickOuterDeadzone)
+        rightStickOuterDeadzone = xendroid.compose.gamepad.StickRange.sanitizeOuterDeadzone(options.rightStickOuterDeadzone)
+        slotInput.setStickOuterDeadzones(leftStickOuterDeadzone, rightStickOuterDeadzone)
         val unbuffered = unbufferedInput.value != options.unbufferedInput
         unbufferedInput.value = options.unbufferedInput
         if (unbuffered && window?.decorView?.isAttachedToWindow == true) applyUnbufferedInput()
-        if (rumbleSettings.value.default != options.rumble) rumbleSettings.value = rumbleSettings.value.copy(default = options.rumble)
+        if (rumbleSettings.value.default != options.rumble) {
+            rumbleSettings.value = rumbleSettings.value.copy(default = options.rumble)
+            wakeFastTick()
+        }
+        if (deviceVibratorFallback != options.deviceVibratorFallback) {
+            deviceVibratorFallback = options.deviceVibratorFallback
+            if (!deviceVibratorFallback) stopRumble()
+            wakeFastTick()
+        }
         val gyro = options.gyroCamera && gyroCamera.available
         if (gyro != gyroEnabled.value) {
             gyroEnabled.value = gyro
@@ -505,6 +686,13 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
     private fun saveControlOptions(change: (xendroid.compose.gamepad.ControlOptions) -> xendroid.compose.gamepad.ControlOptions) {
         lifecycleScope.launch {
             runCatching { controlOptions.update(change) }.onFailure { Log.w(TAG, "Saving the control options failed", it) }
+        }
+    }
+    private val btConnectPermLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
+        // Whether granted or denied, attempt starting phoneControllers (if denied, Status.Failed explains why).
+        if (phoneControllers.host == null && activeTitleState.value != null) {
+            phoneControllers.toggle()
+            refreshPhoneControllers()
         }
     }
     private val lsfgCache = mutableStateOf<String?>(null)
@@ -559,8 +747,10 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
         GameButtons.DEFAULT_LOOKUP
 
     private var vibrator: Vibrator? = null
-    private var lTriggerDown = false
-    private var rTriggerDown = false
+    /** #97, #118: live analog-vs-digital trigger arbitration per device/side (without permanent latch). */
+    private val triggerKeys = xendroid.compose.gamepad.AnalogTriggers.TriggerKeys()
+    /** #97: what P1's trigger axes last sent. */
+    private val triggerSent = xendroid.compose.gamepad.AnalogTriggers.Sent()
 
     /** 15l: the UI scale chosen in the library, for the in-game menu and panels (read per game). */
     private var uiScale = xendroid.compose.ui.theme.UiScale.DEFAULT
@@ -638,6 +828,9 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
                     store.androidToGameKey.firstOrNull()
                         ?: GameButtons.DEFAULT_LOOKUP
                 }
+            launch {
+                store.androidToGameKey.collect { keyMap = it }
+            }
 
             showFpsOverlay.value =
                 withContext(Dispatchers.IO) {
@@ -743,6 +936,18 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
             // no run and boots nothing (the activity is already finishing).
             if (bootCancelled) return@launch
 
+            // A game opened straight from a shortcut or a frontend, before the library ever ran,
+            // had no profile (e.g. Forza Horizon stops at "No Gamer Profiles"). Run only after
+            // external storage permission is granted and reuse session's active ContentLease.
+            session.activeContentLease?.let { lease ->
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        xendroid.compose.core.ProfileBootstrap.ensureDefaultProfile(applicationContext, lease)
+                    }
+                }
+            }
+            if (bootCancelled) return@launch
+
             // Runs left open by a :emu that died (crash, kill) are closed first, then this
             // run starts. Frontend-only launches never start the main process to do it.
             runId = withContext(Dispatchers.IO) {
@@ -767,6 +972,40 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
                     .onFailure { Log.w(TAG, "Fatal report path unavailable", it) }
             }
 
+            // Auto-rollback broken per-game overrides if the previous launch died before healthy frames.
+            bootGuardRollbackNotice = withContext(Dispatchers.IO) {
+                evaluateProfileBootGuardBeforeLaunch(gameUri)
+            }
+            if (bootCancelled) {
+                bootGuardTitleId?.let { tid ->
+                    withContext(Dispatchers.IO) {
+                        runCatching { profileBootGuard.clearPending(tid) }
+                    }
+                }
+                return@launch
+            }
+            bootGuardRollbackNotice?.let { notice ->
+                recordEvent("boot guard", notice, flush = true)
+            }
+
+            // Prevent unbounded shader/pipeline cache growth across many titles (4 GiB LRU cap;
+            // never touches guest cache0/cache1/vfs_cache partitions or saves). Guard D2: refresh
+            // the launching title's shader cache mtime and pass its titleId as keepTitleId; skip
+            // eviction when titleId is unknown so a warm cache is never evicted unprotected.
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    val launchTitleId = bootGuardTitleId
+                        ?: ProfileBootGuard.normalizeTitleId(intent?.getStringExtra(EXTRA_TITLE_ID))
+                    val trimmed = xendroid.compose.core.ShaderCaches.trimForLaunch(
+                        resolveShaderCacheRoot(),
+                        launchTitleId,
+                    )
+                    if (trimmed.files > 0) {
+                        Log.i(TAG, "Trimmed ${trimmed.files} old shader cache files (${trimmed.bytes / (1024 * 1024)} MB)")
+                    }
+                }.onFailure { Log.w(TAG, "Trimming shader cache failed", it) }
+            }
+
             prepareNativeRealPath(gameUri)
 
             // Re-apply the saved display setting immediately before the
@@ -776,9 +1015,30 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
                     fullscreenStretchEnabled.value
                 )
             }
+            // The core reads game patches only from disk: the catalog files that switch a
+            // patch on by default are copied there (a copy the user changed is kept).
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    xendroid.compose.patches.PatchStore(
+                        xendroid.compose.patches.AssetPatchAssets(applicationContext),
+                        xendroid.compose.patches.PatchPaths.patchesDir(),
+                    ).prepareForLaunch()
+                }.onFailure { Log.w(TAG, "Preparing game patches failed", it) }
+            }
 
-            if (bootCancelled) return@launch
+            if (bootCancelled) {
+                bootGuardTitleId?.let { tid ->
+                    withContext(Dispatchers.IO) {
+                        runCatching { profileBootGuard.clearPending(tid) }
+                    }
+                }
+                return@launch
+            }
             installSurfaceView()
+            bootGuardRollbackNotice?.let { notice ->
+                hostToast.show(notice)
+                bootGuardRollbackNotice = null
+            }
         }
     }
 
@@ -838,6 +1098,11 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
     /** U09: the player gave up waiting for the game to start. */
     private fun cancelBoot() {
         bootCancelled = true
+        bootGuardTitleId?.let { tid ->
+            lifecycleScope.launch(Dispatchers.IO) {
+                runCatching { profileBootGuard.clearPending(tid) }
+            }
+        }
         runId?.let { id -> runCatching { xendroid.compose.sessions.SessionRuns.store().ending(id, "cancelled while starting") } }
         recordEvent("exit", "cancelled while starting", flush = true)
         leave()
@@ -893,6 +1158,18 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
      *  limit; the timeline gets each change and the player one notice per rise, five minutes apart. */
     private fun watchThermalHeadroom() {
         if (thermalTick++ % 2 != 0) return
+        val autoVrsThermal = bootChangedSettings?.any {
+            it.startsWith("GPU|vulkan_auto_vrs_thermal = true")
+        } == true
+        val systemHeadroom = if (autoVrsThermal) systemHeadroomReader.read() else null
+        if (systemHeadroom != null) {
+            val (cpuJni, gpuJni) = thermalWatch.recordSystemHeadroom(
+                systemHeadroom.cpuHeadroom, systemHeadroom.gpuHeadroom)
+            runCatching { Emulator.get?.set_system_headroom(cpuJni, gpuJni) }
+        } else if (thermalWatch.lastCpuHeadroom != null || thermalWatch.lastGpuHeadroom != null) {
+            val (cpuJni, gpuJni) = thermalWatch.recordSystemHeadroom(null, null)
+            runCatching { Emulator.get?.set_system_headroom(cpuJni, gpuJni) }
+        }
         val headroom = if (Build.VERSION.SDK_INT >= 30) {
             runCatching { getSystemService(android.os.PowerManager::class.java)?.getThermalHeadroom(10) }.getOrNull()
         } else null
@@ -917,10 +1194,11 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
         val effect = scalingEffect.intValue
         val image = listOfNotNull(
             if (effect < 0) getString(R.string.menu_scaling_inherited)
-            else listOf("Bilinear", "CAS", "FSR", "SGSR", "Lanczos", "CRT").getOrNull(effect),
+            else listOf("Bilinear", "CAS", "FSR", "SGSR", "Lanczos", "CRT", "SGSR1 Edge Direction").getOrNull(effect),
             xendroid.compose.core.PerformancePanel.resolutionScale(changed)?.let { getString(R.string.panel_resolution, it) },
         ).joinToString(" · ")
         val frameGeneration = when {
+            zeroFgMode.value != ZeroFgMode.OFF -> zeroFgStatus()
             !fg.requested -> getString(R.string.menu_off)
             fg.engine == 1 -> "LSFG ×${fg.multiplier}"
             else -> "Win-FG"
@@ -970,9 +1248,38 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
         controllers[deviceId] = id
         val key = device.descriptor ?: "device:$deviceId"
         controllerKeys[deviceId] = key
+        wakeFastTick()
+        // #76: its player comes with its first input ([claimPlayer]).
+        recordEvent("controller", "$what ($id)")
+    }
+
+    /** #76: a controller takes a player when it first plays ([xendroid.compose.gamepad.PadPlay]),
+     *  the one it held before when still free, else the lowest free one. A device that never sends
+     *  input (a handheld's raw controls behind its own mapping service, listed next to the device
+     *  that sends them) takes none, so the controls that play are P1. Every player taken: it plays
+     *  as P1, as before. */
+    private fun claimPlayer(deviceId: Int) {
+        val key = controllerKeys[deviceId] ?: return
+        if (controllerSlots.slotOf(key) != null || key in withoutSlot) return
         val slot = controllerSlots.connect(key)
-        recordEvent("controller", "$what ($id) " + (slot?.let { "as P${it + 1}" } ?: "with no free player slot"))
+        if (slot == null) withoutSlot += key
+        recordEvent("controller", "${controllers[deviceId] ?: "a controller"} " +
+            (slot?.let { "plays as P${it + 1}" } ?: "plays with no free player slot"))
         if (slot != null && slot > 0) session.setSlotConnected(slot, true, "Controller ${slot + 1}")
+        wakeFastTick()
+    }
+
+    /** A controller that hasn't played yet: nothing it sends is the game's (its sticks at rest
+     *  would release P1's). */
+    private fun isIdleController(deviceId: Int): Boolean {
+        val key = controllerKeys[deviceId] ?: return false
+        return controllerSlots.slotOf(key) == null && key !in withoutSlot
+    }
+
+    private fun playsMotion(event: MotionEvent): Boolean {
+        val axes = xendroid.compose.gamepad.AnalogTriggers.readPadAxes(event)
+        return xendroid.compose.gamepad.PadPlay.plays(
+            axes.lx, axes.ly, axes.rx, axes.ry, axes.lt, axes.rt, axes.hatX, axes.hatY)
     }
 
     /** A press, or a push past half, from a physical controller: playing P1, it puts the
@@ -1012,6 +1319,7 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
         controllerSlots.players.forEachIndexed { slot, key ->
             if (slot > 0 && key != null) session.setSlotConnected(slot, true, "Controller ${slot + 1}")
         }
+        wakeFastTick()
     }
 
     /** Per-second flight recorder checks: presentation state changes and guest stalls. */
@@ -1038,10 +1346,36 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
         recordEvent("memory", "trim level $level", flush = level >= 10)
     }
 
+    /** The core gave up before the game ran ([EmulatorSession.bootFailure]). Vulkan not starting
+     *  on a custom driver ("graphics custom": the one the core tried, from the global or the
+     *  game's config or the launch sheet) is a driver failure, with the system driver one tap
+     *  away; on the system driver ("graphics") it is not, whatever the config says. */
+    private fun showBootFailure(reason: String) {
+        val customDriver = reason == "graphics custom"
+        val graphics = customDriver || reason == "graphics"
+        showLaunchFailure(
+            when {
+                customDriver -> getString(R.string.host_core_failed_graphics)
+                graphics -> getString(R.string.host_core_failed_graphics_system)
+                else -> getString(R.string.host_core_failed, reason)
+            },
+            "The emulator core did not start: " + when {
+                customDriver -> "Vulkan did not start with the custom GPU driver"
+                graphics -> "Vulkan did not start with the system GPU driver"
+                else -> reason
+            },
+            if (customDriver) xendroid.compose.ui.ingame.LaunchFailure.Kind.DRIVER
+            else xendroid.compose.ui.ingame.LaunchFailure.Kind.CORE,
+            driverFromConfig = false)
+    }
+
     /** [shown] in the dialog, in the shown language; [logged] (English) in the run's record.
-     *  15e (DroidDeck `02f356f`): the dialog stays with Back, Try again and Share logs. */
+     *  15e (DroidDeck `02f356f`): the dialog stays with Back, Try again and Share logs.
+     *  [driverFromConfig]: a [kind] CORE becomes DRIVER when the config has a custom driver
+     *  (off when the core said which driver it tried). */
     private fun showLaunchFailure(shown: String, logged: String = shown,
-                                  kind: xendroid.compose.ui.ingame.LaunchFailure.Kind = xendroid.compose.ui.ingame.LaunchFailure.Kind.OTHER) {
+                                  kind: xendroid.compose.ui.ingame.LaunchFailure.Kind = xendroid.compose.ui.ingame.LaunchFailure.Kind.OTHER,
+                                  driverFromConfig: Boolean = true) {
         launchFailure = logged
         recordEvent("error", logged, flush = true)
         if (isFinishing || isDestroyed) return
@@ -1062,7 +1396,7 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
                 }.getOrNull().orEmpty()
             }
             // A core that did not start on a custom driver may start on the system one.
-            val customDriver = withContext(Dispatchers.IO) {
+            val customDriver = driverFromConfig && withContext(Dispatchers.IO) {
                 runCatching { inGameConfig.driverPath(activeTitleState.value) }.getOrNull()?.isNotBlank() == true
             }
             val shownKind = if (kind == xendroid.compose.ui.ingame.LaunchFailure.Kind.CORE && customDriver)
@@ -1075,9 +1409,13 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
                         val mode = xendroid.compose.ui.design.InputModeStore.read(this@EmulatorHostActivity)
                             .resolve(xendroid.compose.ui.design.rememberControllerConnected())
                         xendroidTheme(mode = mode) {
-                            xendroid.compose.ui.ingame.LaunchFailureScreen(failure, loadingArt.value,
-                                onBack = ::leave, onRetry = { tryAgain() }, onShareLogs = { shareSessionLogs(null) },
-                                onRetrySystemDriver = { tryAgain(systemDriver = true) })
+                            androidx.compose.runtime.CompositionLocalProvider(
+                                xendroid.compose.ui.design.LocalSwapConfirm provides swapConfirm,
+                            ) {
+                                xendroid.compose.ui.ingame.LaunchFailureScreen(failure, loadingArt.value,
+                                    onBack = ::leave, onRetry = { tryAgain() }, onShareLogs = { shareSessionLogs(null) },
+                                    onRetrySystemDriver = { tryAgain(systemDriver = true) })
+                            }
                         }
                     }
                 }
@@ -1103,8 +1441,8 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
         }.getOrNull()?.takeIf { it in 0..100 }
         level?.let { add(xendroid.compose.ui.ingame.MenuStat("$it%", label = getString(R.string.xd_menu_battery))) }
         runCatching { session.activeDriverIdentity() }.getOrNull()?.let { d ->
-            add(xendroid.compose.ui.ingame.MenuStat(listOf(d.driverName, d.driverInfo).filter { it.isNotBlank() }.joinToString(" ")
-                .ifBlank { d.label }.take(40)))
+            val text = formatMenuDriverStat(d.driverName, d.driverInfo, d.label)
+            if (text.isNotEmpty()) add(xendroid.compose.ui.ingame.MenuStat(text))
         }
     }
 
@@ -1133,8 +1471,13 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
         }
-        runCatching { startActivity(relaunch) }.onFailure { Log.w(TAG, "Starting the game again failed", it) }
-        leave()
+        // Only this activity goes (its process with it): leave() removes the task, or sends it
+        // back, for a game started from outside the app, and the main activity just started in
+        // it to relaunch the game went with it. Without that start, leave() as before, so no
+        // empty task stays behind.
+        runCatching { startActivity(relaunch) }
+            .onSuccess { finish() }
+            .onFailure { Log.w(TAG, "Starting the game again failed", it); leave() }
     }
 
     private fun enterImmersiveMode() {
@@ -1216,6 +1559,131 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
             )
         }.isSuccess
 
+    private fun resolveBootTitleId(gamePath: String): String? = runCatching {
+        val file = java.io.File(gamePath)
+        if (!file.isFile) return@runCatching null
+        val meta = xendroid.compose.core.GameMetadataSource()
+        val lower = file.name.lowercase(java.util.Locale.ROOT)
+        val raw = when {
+            lower.endsWith(".iso") -> meta.readTitleIdPath(gamePath, xendroid.compose.data.GameFormat.ISO)
+            lower.endsWith(".zar") -> meta.readTitleIdPath(gamePath, xendroid.compose.data.GameFormat.ZAR)
+            lower.endsWith(".xex") -> meta.readTitleIdPath(gamePath, xendroid.compose.data.GameFormat.XEX_FOLDER)
+            !file.name.contains('.') -> meta.readGodPath(gamePath)?.titleId
+            else -> null
+        }
+        ProfileBootGuard.normalizeTitleId(raw)
+    }.getOrNull()
+
+    /** Isolated API 30+ helper so ART on API 29 never soft-verifies ApplicationExitInfo references. */
+    @RequiresApi(Build.VERSION_CODES.R)
+    private object Api30ExitInfo {
+        fun recentEmuExitRecords(
+            context: android.content.Context,
+        ): List<xendroid.compose.core.ExitInfoFormatter.ExitRecord> {
+            val am = context.getSystemService(android.app.ActivityManager::class.java)
+                ?: return emptyList()
+            return am.getHistoricalProcessExitReasons(null, 0, 16)
+                .filter { it.processName.orEmpty().endsWith(":emu") }
+                .map { info ->
+                    xendroid.compose.core.ExitInfoFormatter.ExitRecord(
+                        reasonCode = info.reason,
+                        processName = info.processName.orEmpty(),
+                        pid = info.pid,
+                        timestampMs = info.timestamp,
+                        status = info.status,
+                    )
+                }
+        }
+    }
+
+    private fun readRecentEmuExitReason(pending: ProfileBootGuard.PendingBoot?): Int? {
+        if (pending == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+        return runCatching {
+            ProfileBootGuard.selectMatchingEmuExitReason(
+                Api30ExitInfo.recentEmuExitRecords(this),
+                pending,
+            )
+        }.getOrNull()
+    }
+
+    private fun readGameOverridesForGuard(store: ConfigStore, titleId: String): Map<String, String> {
+        val handle = store.openGameConfig(titleId)
+        return try {
+            buildMap {
+                xendroid.compose.settings.SettingsSchema.allSettings.forEach { s ->
+                    handle.getString(s.section, s.name)?.let { put(s.key, it) }
+                }
+            }
+        } finally {
+            handle.closeDiscard()
+        }
+    }
+
+    private fun applyGameOverridesForGuard(
+        store: ConfigStore,
+        titleId: String,
+        targetOverrides: Map<String, String>,
+    ) {
+        store.editGameConfig(titleId) { handle ->
+            xendroid.compose.settings.SettingsSchema.allSettings.forEach { s ->
+                val target = targetOverrides[s.key]
+                if (target == null) handle.remove(s.section, s.name)
+                else handle.putSetting(s, target)
+            }
+        }
+    }
+
+    private fun resolveShaderCacheRoot(): java.io.File {
+        val configuredCache = ConfigStore(applicationContext).openLiveSnapshot().let { handle ->
+            try { handle.getString("Storage", "cache_root") } finally { handle.closeDiscard() }
+        }
+        return xendroid.compose.core.ShaderCaches.cacheRoot(
+            java.io.File(Utils.get_storage_root_path()),
+            configuredCache,
+        )
+    }
+
+    private fun evaluateProfileBootGuardBeforeLaunch(gamePath: String): String? = runCatching {
+        if (bootCancelled) return@runCatching null
+        val titleId = resolveBootTitleId(gamePath)
+            ?: ProfileBootGuard.normalizeTitleId(intent?.getStringExtra(EXTRA_TITLE_ID))
+            ?: return@runCatching null
+        bootGuardTitleId = titleId
+        if (bootCancelled) return@runCatching null
+        val store = ConfigStore(applicationContext)
+        val currentOverrides = readGameOverridesForGuard(store, titleId)
+        val previousPending = profileBootGuard.recordFor(titleId)?.pending
+        val decision = profileBootGuard.evaluateBeforeLaunch(
+            titleId = titleId,
+            currentOverrides = currentOverrides,
+            recentExitReason = readRecentEmuExitReason(previousPending),
+        )
+        val notice = when (decision) {
+            is ProfileBootGuard.RollbackDecision.RollbackTo -> {
+                if (bootCancelled) return@runCatching null
+                applyGameOverridesForGuard(store, titleId, decision.targetOverrides)
+                if (bootCancelled) return@runCatching null
+                profileBootGuard.markBootPending(titleId, decision.targetOverrides, pid = Process.myPid())
+                Log.w(TAG, "ProfileBootGuard rolled back $titleId (${decision.reason})")
+                if (decision.targetOverrides.isEmpty()) {
+                    "Last launch failed; reverted game settings to defaults."
+                } else {
+                    "Last launch failed; reverted game settings to last known good profile."
+                }
+            }
+            ProfileBootGuard.RollbackDecision.NoRollback -> {
+                if (bootCancelled) return@runCatching null
+                profileBootGuard.markBootPending(titleId, currentOverrides, pid = Process.myPid())
+                null
+            }
+        }
+        if (bootCancelled) {
+            profileBootGuard.clearPending(titleId)
+            return@runCatching null
+        }
+        notice
+    }.onFailure { Log.w(TAG, "ProfileBootGuard pre-boot check failed", it) }.getOrNull()
+
     private fun prepareNativeRealPath(
         absPath: String
     ) {
@@ -1236,7 +1704,8 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
                     Utils.get_log_file_path(),
 
                 "--log_append=true",
-            ) + launchOptionArgs().also { launchArgsUsed = it }.toTypedArray()
+            ) + systemLinkArgs().toTypedArray() +
+                launchOptionArgs().also { launchArgsUsed = it }.toTypedArray()
         )
 
         session.setupUriInfoListFile(
@@ -1248,6 +1717,25 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
 
     /** The options this launch passed to the core (R4), for the loading screen. */
     private var launchArgsUsed: List<String> = emptyList()
+
+    /** The Wi-Fi multicast lock, while a game runs with system link (core/SystemLink.kt). */
+    private var multicastLock: android.net.wifi.WifiManager.MulticastLock? = null
+
+    /** System link's address, broadcast and Ethernet address for the core, and the multicast lock
+     *  when it is on. Read from the global config: the network is the device's, not a game's. */
+    private fun systemLinkArgs(): List<String> = runCatching {
+        val handle = xendroid.compose.settings.ConfigStore(applicationContext).openLiveSnapshot()
+        val (enabled, peers) = try {
+            handle.getBool(xendroid.compose.core.SystemLink.SECTION, xendroid.compose.core.SystemLink.ENABLED, false) to
+                handle.getString(xendroid.compose.core.SystemLink.SECTION, xendroid.compose.core.SystemLink.PEERS)
+        } finally { handle.closeDiscard() }
+        if (enabled) {
+            multicastLock = multicastLock ?: xendroid.compose.core.SystemLink.multicastLock(this)?.also { it.acquire() }
+            recordEvent("system link", "on")
+        }
+        val overVpn = !peers?.trim('"', ' ').isNullOrEmpty()
+        xendroid.compose.core.SystemLink.launchArgs(this, overVpn)
+    }.onFailure { Log.w(TAG, "System link setup failed", it) }.getOrDefault(emptyList())
 
     /** Batch 2: what the loading screen says about the launch once the title is known. */
     private fun loadingDetailsOf(title: String): xendroid.compose.ui.ingame.LoadingDetails {
@@ -1330,9 +1818,17 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
             if (started) session.detachSurface()
         }, statusChanged = {
             externalDisplayLabel.value = it
-            gameOnExternalDisplay.value = externalDisplay?.activeDisplay != null
+            val extId = externalDisplay?.activeDisplay?.displayId
+            gameOnExternalDisplay.value = extId != null
+            dualScreenDashboard?.setGameOutputDisplay(extId)
         })
-        tvMargin.floatValue = getSharedPreferences(DISPLAY_SETTINGS_PREFS, MODE_PRIVATE).getFloat("tv_margin_percent", 0f)
+        val displayPrefs = getSharedPreferences(DISPLAY_SETTINGS_PREFS, MODE_PRIVATE)
+        secondaryDashboardEnabled.value = displayPrefs.getBoolean("secondary_dashboard", false)
+        dualScreenDashboard = runCatching {
+            DualScreenDashboard(this, initialEnabled = secondaryDashboardEnabled.value)
+        }.getOrNull()
+        dualScreenDashboard?.setGameOutputDisplay(externalDisplay?.activeDisplay?.displayId)
+        tvMargin.floatValue = displayPrefs.getFloat("tv_margin_percent", 0f)
             .coerceIn(0f, xendroid.compose.core.TvMargin.MAX)
         externalDisplay?.setMargin(tvMargin.floatValue)
 
@@ -1351,6 +1847,28 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
                             Configuration.ORIENTATION_LANDSCAPE
 
                     val booted by bootedState
+
+                    // Main Surface Authority: follow the actual native owner, not the requested mode.
+                    LaunchedEffect(booted) {
+                        if (!booted) return@LaunchedEffect
+                        while (isActive) {
+                            zeroFgMode.value = session.zeroFgMode()
+                            zeroFgMultiplier.intValue = session.zeroFgMultiplier()
+                            val active = session.zeroFgMainSurfaceActive()
+                            zeroFgDisplayVote.update(active,
+                                externalDisplay?.outputSurfaceView ?: surfaceView,
+                                externalDisplay?.outputWindow ?: window, zeroFgSurfaceGeneration)
+                            if (zeroFgActive.value && !active) {
+                                val legacy = session.presentationState()
+                                // Restore the exact legacy request after releasing B's vote,
+                                // including a manual refresh or a target chosen while paused.
+                                if (legacy.requested) selectRefresh(this@EmulatorHostActivity, legacy.hz)
+                                else releaseFrameGenerationRefresh()
+                            }
+                            zeroFgActive.value = active
+                            delay(100)
+                        }
+                    }
 
                     val playingTitle by activeTitleState
                     val controls =
@@ -1449,6 +1967,9 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
                         splitRecorded = text
                     }
 
+                    androidx.compose.runtime.CompositionLocalProvider(
+                        xendroid.compose.ui.design.LocalSwapConfirm provides swapConfirm,
+                    ) {
                     Box(Modifier.fillMaxSize().onGloballyPositioned { c ->
                         val next = c.size to c.positionInWindow().y.roundToInt()
                         if (next != layoutBox) layoutBox = next
@@ -1521,6 +2042,11 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
                                             maybeVibrate()
                                         }
                                         if (kc in KC_RTHUMB_LEFT..KC_RTHUMB_DOWN) touchStickHeld[kc] = pressed
+                                        if (menuState.value.developer &&
+                                            glitchChord.onGuestKey(kc, pressed, SystemClock.elapsedRealtime())
+                                        ) {
+                                            captureGlitchSnapshot()
+                                        }
 
                                         session.keyEvent(
                                             kc,
@@ -1546,29 +2072,48 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
                                 // applies its owner's intensity. Their input is held meanwhile.
                                 launch {
                                     while (isActive) {
-                                        delay(50)
+                                        val now = SystemClock.uptimeMillis()
                                         // U10: the same for the keyboard grid, in two dimensions.
-                                        if (keyboardRequestState.value != null && gridHatDirection != 4 &&
-                                            gridRepeat.press(gridHatDirection, SystemClock.uptimeMillis())) {
+                                        val kbHeld = keyboardRequestState.value != null && gridHatDirection != 4
+                                        if (kbHeld && gridRepeat.press(gridHatDirection, now)) {
                                             keyboardGrid.value = keyboardGrid.value.move(gridHatDirection % 3 - 1, gridHatDirection / 3 - 1)
                                         }
+                                        val ssHeld = saveStatesOpen.value && !hasGuestPrompt() && saveStatesHatDirection != 4
+                                        if (ssHeld && saveStatesGridRepeat.press(saveStatesHatDirection, now)) {
+                                            stepSaveStatesDirection(saveStatesHatDirection % 3 - 1, saveStatesHatDirection / 3 - 1)
+                                        }
+
                                         // U04: a stick or hat held on a menu keeps moving at the menu's pace.
                                         val heldDirection = if (panelNavPrev) -1 else if (panelNavNext) 1 else 0
                                         if (heldDirection != 0) panelNav()?.let { nav ->
-                                            if (navRepeat.press(heldDirection, SystemClock.uptimeMillis())) movePanelSelection(nav, heldDirection)
+                                            if (navRepeat.press(heldDirection, now)) movePanelSelection(nav, heldDirection)
                                         }
                                         // Round 2: held left or right on a menu row keeps changing its value.
                                         val heldAdjust = if (panelNavLeft) -1 else if (panelNavRight) 1 else 0
-                                        if (heldAdjust != 0 && menuRowsActive() && navRepeat.press(heldAdjust * 2, SystemClock.uptimeMillis())) {
+                                        val menuAdjustHeld = heldAdjust != 0 && menuRowsActive()
+                                        if (menuAdjustHeld && navRepeat.press(heldAdjust * 2, now)) {
                                             adjustSelectedRow(heldAdjust)
                                         }
                                         val playing = foregroundState.value && !menuState.value.open && !session.isPaused()
                                         val phones = phoneControllers.host != null
-                                        val controllerRumble = rumbleSettings.value.anyOn
+                                        val hasPhysicalController = controllerSlots.players.any {
+                                            it != null && !it.startsWith(xendroid.compose.companion.CompanionHost.KEY_PREFIX)
+                                        }
+                                        val controllerRumble = rumbleSettings.value.anyOn && hasPhysicalController
                                         val guest = if (playing && (controllerRumble || phones)) session.rumbleState() else null
                                         if (phones) runCatching { phoneControllers.tick(playing, guest) }
                                         val state = if (controllerRumble) guest else null
                                         if (state == null) stopRumble() else runCatching { driveRumble(state) }
+                                        if (playing && menuState.value.developer && glitchChord.poll(SystemClock.elapsedRealtime())) {
+                                            captureGlitchSnapshot()
+                                        }
+                                        // #123: suspend completely (0 Hz) when touch-only, menu-idle, or backgrounded without companion phones.
+                                        val needFastTick = kbHeld || ssHeld || heldDirection != 0 || menuAdjustHeld || phones || (playing && controllerRumble) || (playing && menuState.value.developer)
+                                        if (needFastTick) {
+                                            delay(50)
+                                        } else {
+                                            fastTickWake.receive()
+                                        }
                                     }
                                 }
                                 syncControllerSlots()
@@ -1586,10 +2131,7 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
                                     }
 
                                     val activeTitle = session.activeTitleId()
-                                    performanceHints.update(session.presenterWork(),
-                                        1_000_000_000L / session.fpsLimit().coerceAtLeast(30),
-                                        foregroundState.value && !menuState.value.open)
-                                    performanceHintsLabel.value = performanceHints.status
+                                    syncPerformanceHints()
                                     val activeRun = runId
                                     if (activeTitle != controlsTitleId) {
                                         controlsTitleId = activeTitle
@@ -1615,6 +2157,9 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
                                             recordEvent("driver", driver.label)
                                         }
                                         if (activeTitle != null) lifecycleScope.launch(Dispatchers.IO) {
+                                            runCatching {
+                                                xendroid.compose.core.ShaderCaches.touchTitle(resolveShaderCacheRoot(), activeTitle)
+                                            }.onFailure { Log.w(TAG, "Refreshing active title shader cache mtime failed", it) }
                                             runCatching { SessionLogs.noteTitle(activeTitle, BuildConfig.VERSION_NAME) }
                                                 .onFailure { Log.w(TAG, "Writing diagnostic session context failed", it) }
                                             val profile = runCatching { firstPlayerXuid() }
@@ -1695,9 +2240,30 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
                                         it.verdict != xendroid.compose.core.FrameGenerationGovernor.Verdict.OFF
                                     }?.let { "Budget (advisory, never acts): ${it.text}" }
                                     notePresentation(fgNow, runningNow, guestFrames ?: session.hostPresentSubmissionCount())
+                                    if (profileBootGuard.hasActivePending) {
+                                        val confirmed = withContext(Dispatchers.IO) {
+                                            runCatching {
+                                                profileBootGuard.onFrameSample(
+                                                    isRunning = runningNow,
+                                                    guestFrameMs = session.lastFrameTimeMs(),
+                                                    averageFps = session.averageFps(),
+                                                    hostSubmissions = session.hostPresentSubmissionCount(),
+                                                )
+                                            }.onFailure { Log.w(TAG, "ProfileBootGuard sample failed", it) }
+                                                .getOrDefault(false)
+                                        }
+                                        if (confirmed) {
+                                            recordEvent(
+                                                "boot guard",
+                                                "healthy boot confirmed (${bootGuardTitleId ?: activeTitle ?: "unknown"})",
+                                            )
+                                        }
+                                    }
                                     if (runningNow) watchThermalHeadroom()
                                     val compileStats = session.shaderCompileStats()
                                     if (bootStatus.value != null) {
+                                        // The core gave up before the game ran: say why, once.
+                                        if (launchFailure == null) session.bootFailure()?.let(::showBootFailure)
                                         val elapsed = (android.os.SystemClock.elapsedRealtime() - createdAtMs) / 1000
                                         if ((guestFrames ?: 0L) > 0L) {
                                             bootStatus.value = null
@@ -1729,7 +2295,49 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
                                             null -> {}
                                         }
                                     }
-                                    if (menuState.value.open) menuStatus.value = buildMenuStatus()
+                                    val audioStatsNow = session.audioRunStats()
+                                    val curFps = session.averageFps()
+                                    val curFrameMs = session.lastFrameTimeMs()
+                                    if (runningNow) {
+                                        glitchRecorder.record(
+                                            GlitchRecorder.Sample(
+                                                elapsedMs = android.os.SystemClock.elapsedRealtime() - createdAtMs,
+                                                guestFps = curFps,
+                                                frameMs = curFrameMs,
+                                                presentCount = session.hostPresentSubmissionCount(),
+                                                audioConcealedBlocks = audioStatsNow?.getOrNull(2) ?: 0L,
+                                                pipelinesCompiled = compileStats?.getOrNull(0) ?: 0L,
+                                                thermalStatus = lastThermalStatus,
+                                                zeroFgActive = zeroFgActive.value,
+                                            )
+                                        )
+                                    }
+                                    if (secondaryDashboardEnabled.value) {
+                                        dualScreenDashboard?.let { dash ->
+                                            val batC = xendroid.compose.sessions.SessionRuns.batteryCelsius(applicationContext) ?: 0f
+                                            val padPct = readControllerBatteryPercent()
+                                            val recentFeed = runEvents.snapshot().events.takeLast(5).map { xendroid.compose.sessions.describeEvent(it) }
+                                            dash.update(
+                                                DualScreenDashboard.DashboardSnapshot(
+                                                    gameName = loadingName ?: activeTitle ?: "XenDroid+",
+                                                    titleId = activeTitle,
+                                                    driverLabel = session.activeDriverIdentity()?.label,
+                                                    fps = curFps,
+                                                    frameMs = curFrameMs,
+                                                    playedSeconds = (android.os.SystemClock.elapsedRealtime() - createdAtMs) / 1000L,
+                                                    pipelinesCompiled = compileStats?.getOrNull(0) ?: 0L,
+                                                    audioConcealed = audioStatsNow?.getOrNull(2) ?: 0L,
+                                                    batteryCelsius = batC,
+                                                    controllerBatteryPercent = padPct,
+                                                    recentEvents = recentFeed,
+                                                )
+                                            )
+                                        }
+                                    }
+                                    if (menuState.value.open) {
+                                        menuStatus.value = buildMenuStatus()
+                                        menuClock.value = currentClockText()
+                                    }
                                     // 15n: the performance panel, built only while it is on screen.
                                     panelSnapshot.value = if (performanceOverlayEnabled.value &&
                                         hudDetail.value == xendroid.compose.core.HudDetail.PANEL) {
@@ -1795,80 +2403,157 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
                                     Modifier.fillMaxSize(),
                             )
 
-                            if (editorOpen.value) {
-                                xendroidTheme(mode = hostMode) { GamepadEditorScreen(
-                                    controller = gamepad,
-                                    onDone = { editorOpen.value = false },
-                                    inGame = true,
-                                    titleId = activeTitleState.value,
-                                    gameName = loadingName,
-                                ) }
-                            } else if (menuState.value.open) {
+                            val menuVisible = !editorOpen.value && !keymapOpen.value && !saveStatesOpen.value && menuState.value.open
+                            val menuReducedMotion = xendroid.compose.ui.design.rememberReducedMotion()
+                            androidx.compose.animation.AnimatedVisibility(
+                                visible = menuVisible,
+                                enter = androidx.compose.animation.fadeIn(
+                                    androidx.compose.animation.core.tween(
+                                        if (menuReducedMotion) 1 else xendroid.compose.ui.design.XdMotion.FAST_MS
+                                    )
+                                ),
+                                exit = androidx.compose.animation.fadeOut(
+                                    androidx.compose.animation.core.tween(
+                                        if (menuReducedMotion) 1 else xendroid.compose.ui.design.XdMotion.EXIT_MS
+                                    )
+                                ),
+                            ) {
                                 xendroidTheme(scale = uiScale, mode = hostMode) {
                                     // Round 2: the menu's values from this activity's state ([menuModel]).
                                     LaunchedEffect(cfg.globals.style) { controlStyle.value = xendroid.compose.gamepad.ControlStyle.parse(cfg.globals.style) }
                                     InGameMenu(
                                         state = menuState.value,
                                         model = menuModel(cfg),
-                                        onPage = { page -> menuState.value = menuState.value.copy(page = page, chip = 0) },
-                                        onSelect = { index -> menuState.value = menuState.value.select(index) },
-                                        onAction = ::performMenuAction,
-                                        onAdjust = ::adjustMenuAction,
-                                        onChoose = ::chooseMenuOption,
-                                        onSet = ::setMenuValue,
-                                        onSetDone = ::finishMenuValue,
-                                        onLogChoice = ::chooseLogSession,
-                                        onQuitChoice = ::chooseMenuQuit,
+                                        onPage = { page ->
+                                            if (menuVisible) {
+                                                menuPadNav.value = false
+                                                menuState.value = menuState.value.goToPage(page)
+                                            }
+                                        },
+                                        onSelect = { index ->
+                                            if (menuVisible) {
+                                                menuPadNav.value = false
+                                                menuState.value = menuState.value.select(index)
+                                            }
+                                        },
+                                        onAction = { action -> if (menuVisible) performMenuAction(action) },
+                                        onAdjust = { action, delta -> if (menuVisible) adjustMenuAction(action, delta) },
+                                        onChoose = { action, index -> if (menuVisible) chooseMenuOption(action, index) },
+                                        onSet = { action, fraction -> if (menuVisible) setMenuValue(action, fraction) },
+                                        onSetDone = { action -> if (menuVisible) finishMenuValue(action) },
+                                        onLogChoice = { idx ->
+                                            if (menuVisible) {
+                                                menuPadNav.value = false
+                                                chooseLogSession(idx)
+                                            }
+                                        },
+                                        onQuitChoice = { quit ->
+                                            if (menuVisible) {
+                                                menuPadNav.value = false
+                                                chooseMenuQuit(quit)
+                                            }
+                                        },
+                                        onDismiss = { if (menuVisible) backMenu() },
+                                        highlightSelection = (hostMode == xendroid.compose.ui.design.InputMode.CONTROLLER) || menuPadNav.value,
+                                    )
+                                }
+                            }
+
+                            if (editorOpen.value) {
+                                xendroidTheme(mode = hostMode) { GamepadEditorScreen(
+                                    controller = gamepad,
+                                    onDone = { editorOpen.value = false; surfaceView?.requestFocus() },
+                                    inGame = true,
+                                    titleId = activeTitleState.value,
+                                    gameName = loadingName,
+                                ) }
+                            } else if (keymapOpen.value) {
+                                xendroidTheme(scale = uiScale, mode = hostMode) {
+                                    androidx.compose.runtime.CompositionLocalProvider(
+                                        xendroid.compose.ui.design.LocalXdToast provides hostToast,
+                                    ) {
+                                        Box(Modifier.fillMaxSize()) {
+                                            xendroid.compose.ui.keymap.KeymapScreen(
+                                                vm = hostKeymapVm,
+                                                onBack = { keymapOpen.value = false; surfaceView?.requestFocus() },
+                                                inGame = true,
+                                            )
+                                            xendroid.compose.ui.design.XdToastHost(
+                                                hostToast,
+                                                Modifier.align(Alignment.BottomCenter),
+                                            )
+                                        }
+                                    }
+                                }
+                            } else if (saveStatesOpen.value) {
+                                xendroidTheme(scale = uiScale, mode = hostMode) {
+                                    SaveStatesOverlay(
+                                        state = saveStatesState.value,
+                                        onSelectSlot = { idx -> saveStatesState.value = saveStatesState.value.selectSlot(idx) },
+                                        onSave = ::saveToSelectedSlot,
+                                        onLoad = ::loadSelectedSlot,
+                                        onUndo = ::undoLastSaveStateLoad,
+                                        onAskDelete = { saveStatesState.value = saveStatesState.value.askDeleteSelected() },
+                                        onCancelDelete = { saveStatesState.value = saveStatesState.value.cancelDelete() },
+                                        onConfirmDelete = ::confirmDeleteSaveState,
+                                        onClose = { closeSaveStates(resumeGame = false) },
+                                        onColumnsChanged = { cols -> saveStatesColumns = cols },
                                     )
                                 }
                             } else if (
-                                booted && keyboardRequestState.value == null &&
+                                !menuState.value.open && booted && keyboardRequestState.value == null &&
                                 discRequestState.value == null && messageBoxRequestState.value == null
                             ) {
                                 // Round 2: no button over the game; a drag in from the left edge opens the menu.
                                 InGameMenuEdge(
-                                    onOpen = { openMenu() },
+                                    onOpen = { openMenu(fromPad = false) },
                                     modifier = Modifier.align(Alignment.CenterStart),
                                 )
                             }
 
                             val keyboardRequest by
                                 keyboardRequestState
+                            val messageBoxRequest by
+                                messageBoxRequestState
+                            val discRequest by
+                                discRequestState
 
-                            LaunchedEffect(
-                                booted
-                            ) {
-                                if (!booted) {
-                                    return@LaunchedEffect
-                                }
-
+                            // #123: single guest UI prompt poll (replaces 3 separate 150 ms coroutines) and suspends at 0 Hz in background.
+                            LaunchedEffect(booted) {
+                                if (!booted) return@LaunchedEffect
                                 while (isActive) {
-                                    if (
-                                        keyboardRequestState.value ==
-                                            null
-                                    ) {
-                                        session
-                                            .keyboardRequest()
-                                            ?.let { req ->
-
-                                                val maxUnits = if (req.maxLength <= 0) Int.MAX_VALUE else req.maxLength
-                                                keyboardGrid.value = xendroid.compose.ui.keyboard.KeyboardGrid(maxUnits = maxUnits)
-                                                    .withText(req.defaultText.orEmpty())
-                                                gridHatDirection = 4
-                                                gridRepeat.release()
-
-                                                panelSelectedState.intValue =
-                                                    0
-
-                                                keyboardRequestState.value =
-                                                    req
-                                                recordEvent("guest-ui", "text entry prompt")
-                                            }
+                                    if (!foregroundState.value) {
+                                        androidx.compose.runtime.snapshotFlow { foregroundState.value }.first { it }
                                     }
-
-                                    delay(
-                                        KEYBOARD_POLL_MS
-                                    )
+                                    if (keyboardRequestState.value == null) {
+                                        session.keyboardRequest()?.let { req ->
+                                            val maxUnits = if (req.maxLength <= 0) Int.MAX_VALUE else req.maxLength
+                                            keyboardGrid.value = xendroid.compose.ui.keyboard.KeyboardGrid(maxUnits = maxUnits)
+                                                .withText(req.defaultText.orEmpty())
+                                            gridHatDirection = 4
+                                            gridRepeat.release()
+                                            panelSelectedState.intValue = 0
+                                            keyboardRequestState.value = req
+                                            recordEvent("guest-ui", "text entry prompt")
+                                        }
+                                    }
+                                    if (messageBoxRequestState.value == null) {
+                                        session.messageBoxRequest()?.let { req ->
+                                            panelSelectedState.intValue = req.activeButton
+                                            messageBoxRequestState.value = req
+                                            recordEvent("guest-ui", "message box (${req.buttons?.size ?: 0} buttons)")
+                                        }
+                                    }
+                                    if (discRequestState.value == null) {
+                                        session.discRequest()?.let { req ->
+                                            // The disc the game asks for first, by the number in its label.
+                                            panelSelectedState.intValue =
+                                                xendroid.compose.ui.disc.requestedDiscIndex(req)
+                                            discRequestState.value = req
+                                            recordEvent("guest-ui", "disc ${req.discNumber} requested", flush = true)
+                                        }
+                                    }
+                                    delay(KEYBOARD_POLL_MS)
                                 }
                             }
 
@@ -1876,61 +2561,13 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
                                 xendroidTheme(scale = uiScale, mode = hostMode) {
                                     GuestKeyboardPanel(
                                         request = req,
-
                                         grid = keyboardGrid.value,
-
                                         onGridChange = { keyboardGrid.value = it },
-
-                                        onAccept = {
-                                            text ->
-                                            acceptKeyboard(
-                                                text
-                                            )
-                                        },
-
-                                        onCancel = {
-                                            cancelKeyboard()
-                                        },
-
-                                        modifier =
-                                            Modifier.fillMaxSize(),
-
+                                        onAccept = { text -> acceptKeyboard(text) },
+                                        onCancel = { cancelKeyboard() },
+                                        modifier = Modifier.fillMaxSize(),
                                         gameName = loadingName,
                                         art = loadingArt.value,
-                                    )
-                                }
-                            }
-
-                            val messageBoxRequest by
-                                messageBoxRequestState
-
-                            LaunchedEffect(
-                                booted
-                            ) {
-                                if (!booted) {
-                                    return@LaunchedEffect
-                                }
-
-                                while (isActive) {
-                                    if (
-                                        messageBoxRequestState.value ==
-                                            null
-                                    ) {
-                                        session
-                                            .messageBoxRequest()
-                                            ?.let { req ->
-
-                                                panelSelectedState.intValue =
-                                                    req.activeButton
-
-                                                messageBoxRequestState.value =
-                                                    req
-                                                recordEvent("guest-ui", "message box (${req.buttons?.size ?: 0} buttons)")
-                                            }
-                                    }
-
-                                    delay(
-                                        KEYBOARD_POLL_MS
                                     )
                                 }
                             }
@@ -1939,57 +2576,11 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
                                 xendroidTheme(scale = uiScale, mode = hostMode) {
                                     GuestMessageBoxPanel(
                                         request = req,
-
-                                        selected =
-                                            panelSelectedState.intValue,
-
-                                        onChoose = {
-                                            button ->
-                                            answerMessageBox(
-                                                button
-                                            )
-                                        },
-
-                                        modifier =
-                                            Modifier.fillMaxSize(),
-
+                                        selected = panelSelectedState.intValue,
+                                        onChoose = { button -> answerMessageBox(button) },
+                                        modifier = Modifier.fillMaxSize(),
                                         gameName = loadingName,
                                         art = loadingArt.value,
-                                    )
-                                }
-                            }
-
-                            val discRequest by
-                                discRequestState
-
-                            LaunchedEffect(
-                                booted
-                            ) {
-                                if (!booted) {
-                                    return@LaunchedEffect
-                                }
-
-                                while (isActive) {
-                                    if (
-                                        discRequestState.value ==
-                                            null
-                                    ) {
-                                        session
-                                            .discRequest()
-                                            ?.let { req ->
-
-                                                // The disc the game asks for first, by the number in its label.
-                                                panelSelectedState.intValue =
-                                                    xendroid.compose.ui.disc.requestedDiscIndex(req)
-
-                                                discRequestState.value =
-                                                    req
-                                                recordEvent("guest-ui", "disc ${req.discNumber} requested", flush = true)
-                                            }
-                                    }
-
-                                    delay(
-                                        KEYBOARD_POLL_MS
                                     )
                                 }
                             }
@@ -2022,6 +2613,7 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
                                     )
                                 }
                             }
+                    }
                     }
 
                     val menuOpen = menuState.value.open
@@ -2072,12 +2664,26 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
                     }
 
                     BackHandler(
-                        enabled = menuOpen && !editorOpen.value && !keyboardOpen && !discOpen && !messageBoxOpen
+                        enabled = menuOpen && !editorOpen.value && !keymapOpen.value && !saveStatesOpen.value &&
+                            !keyboardOpen && !discOpen && !messageBoxOpen
                     ) {
                         backMenu()
                     }
+                    BackHandler(enabled = saveStatesOpen.value && !keyboardOpen && !discOpen && !messageBoxOpen) {
+                        val cur = saveStatesState.value
+                        when {
+                            cur.isBusy -> Unit
+                            cur.isConfirmingDelete -> saveStatesState.value = cur.cancelDelete()
+                            else -> closeSaveStates(resumeGame = false)
+                        }
+                    }
                     BackHandler(enabled = editorOpen.value && !keyboardOpen && !discOpen && !messageBoxOpen) {
                         editorOpen.value = false
+                        surfaceView?.requestFocus()
+                    }
+                    BackHandler(enabled = keymapOpen.value && !keyboardOpen && !discOpen && !messageBoxOpen) {
+                        keymapOpen.value = false
+                        surfaceView?.requestFocus()
                     }
                 }
             }
@@ -2126,6 +2732,7 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
         holder: SurfaceHolder
     ) {
         if (externalDisplay?.owns(holder) == false) return
+        ++zeroFgSurfaceGeneration
         surfaceAvailable = true
         recordEvent("surface", if (started) "recreated" else "created, booting the core")
         if (!started) {
@@ -2202,13 +2809,20 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
         holder: SurfaceHolder
     ) {
         if (externalDisplay?.owns(holder) == false) return
+        zeroFgDisplayVote.release()
+        ++zeroFgSurfaceGeneration
         surfaceAvailable = false
         if (!started) return
         recordEvent("surface", "destroyed", flush = true)
 
         pauseForLifecycle()
 
+        val detachStartMs = SystemClock.elapsedRealtime()
         session.detachSurface()
+        val detachElapsedMs = SystemClock.elapsedRealtime() - detachStartMs
+        if (detachElapsedMs >= 1500L) {
+            recordEvent("surface", "detachSurface slow/timed-out (${detachElapsedMs} ms)", flush = true)
+        }
     }
 
     override fun onPause() {
@@ -2238,6 +2852,7 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
     override fun onStart() {
         super.onStart()
         foregroundState.value = true
+        wakeFastTick()
         recordEvent("lifecycle", "foreground")
 
         EmuProcessLink.setEmuForeground(
@@ -2261,11 +2876,17 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
         if (!session.booted) return
         releaseGuestInput()
         if (!session.isPaused()) {
+            val pauseStartMs = SystemClock.elapsedRealtime()
             session.pause()
+            val pauseElapsedMs = SystemClock.elapsedRealtime() - pauseStartMs
             pausedByLifecycle = true
-            recordEvent("pause", "guest paused by the app lifecycle")
+            if (pauseElapsedMs >= 1500L) {
+                recordEvent("pause", "guest lifecycle pause slow/timed-out (${pauseElapsedMs} ms)", flush = true)
+            } else {
+                recordEvent("pause", "guest paused by the app lifecycle")
+            }
         }
-        menuPaused.value = session.isPaused()
+        menuPaused.value = session.isPaused() || pausedByLifecycle
     }
 
     private fun resumeForLifecycle() {
@@ -2278,13 +2899,22 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
             recordEvent("pause", "guest resumed")
         }
         if (gyroEnabled.value && foregroundState.value && !menuState.value.open && hasWindowFocus()) gyroCamera.start()
+        syncPerformanceHints()
+        wakeFastTick()
     }
 
     override fun onDestroy() {
+        zeroFgDisplayVote.release()
         gameModeSignal.update(xendroid.compose.core.GamePhase.NONE)
+        runCatching { multicastLock?.release() }
+        multicastLock = null
         performanceHints.close()
         gyroCamera.stop()
+        stopRumble()
         stopEventSources()
+        glitchChord.reset()
+        dualScreenDashboard?.close()
+        dualScreenDashboard = null
         externalDisplay?.close()
         // The process dies below: tell the phones now (bounded wait, sockets off this thread).
         phoneControllers.close(timeoutMs = 300)
@@ -2321,6 +2951,16 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
             }.onFailure { Log.w(TAG, "Finishing the session run record failed", it) }
         }
 
+        // Clean exit before 10 healthy samples: clear PENDING_BOOT before SIGKILL so
+        // Process.killProcess (SIGNALED/9) never triggers a false settings rollback.
+        if (isFinishing && launchFailure == null &&
+            (profileBootGuard.hasActivePending || bootCancelled)
+        ) {
+            bootGuardTitleId?.let { tid ->
+                runCatching { profileBootGuard.clearPending(tid) }
+            }
+        }
+
         Process.killProcess(
             Process.myPid()
         )
@@ -2331,16 +2971,44 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
     @SuppressLint("RestrictedApi")
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 && isControllerEvent(event) &&
-            event.keyCode != KeyEvent.KEYCODE_BACK) noteControllerUse(event)
+            event.keyCode != KeyEvent.KEYCODE_BACK) {
+            claimPlayer(event.deviceId)
+            noteControllerUse(event)
+        }
         // U10: a controller types on the grid; the focused text field must not eat its D-pad.
-        if (keyboardRequestState.value != null && !editorOpen.value && isControllerEvent(event)) {
+        if (keyboardRequestState.value != null && !editorOpen.value && !keymapOpen.value && isControllerEvent(event)) {
             return when (event.action) {
                 KeyEvent.ACTION_DOWN -> onKeyDown(event.keyCode, event)
                 KeyEvent.ACTION_UP -> onKeyUp(event.keyCode, event)
                 else -> true
             }
         }
-        if (editorOpen.value && !hasGuestPrompt()) {
+        // Host-driven 2D grid navigation for SaveStatesOverlay so focused buttons never steal pad keys.
+        if (saveStatesOpen.value && !hasGuestPrompt() && !editorOpen.value && !keymapOpen.value &&
+            event.keyCode != KeyEvent.KEYCODE_BACK &&
+            (isControllerEvent(event) || isPanelKey(event.keyCode) ||
+                event.keyCode == KeyEvent.KEYCODE_ESCAPE ||
+                event.keyCode == KeyEvent.KEYCODE_DEL ||
+                event.keyCode == KeyEvent.KEYCODE_FORWARD_DEL)
+        ) {
+            return when (event.action) {
+                KeyEvent.ACTION_DOWN -> onKeyDown(event.keyCode, event)
+                KeyEvent.ACTION_UP -> onKeyUp(event.keyCode, event)
+                else -> true
+            }
+        }
+        // Host-driven navigation for InGameMenu so a stray focused view never steals pad/menu keys.
+        if (menuState.value.open && !hasGuestPrompt() && !editorOpen.value && !keymapOpen.value && !saveStatesOpen.value &&
+            event.keyCode != KeyEvent.KEYCODE_BACK &&
+            (isControllerEvent(event) || isPanelKey(event.keyCode) || event.keyCode == KeyEvent.KEYCODE_ESCAPE)
+        ) {
+            return when (event.action) {
+                KeyEvent.ACTION_DOWN -> onKeyDown(event.keyCode, event)
+                KeyEvent.ACTION_UP -> onKeyUp(event.keyCode, event)
+                else -> true
+            }
+        }
+        if ((editorOpen.value || keymapOpen.value) && !hasGuestPrompt()) {
             val code = xendroid.compose.gamepad.MenuButtons.frontendKey(event.keyCode, swapConfirm)
                 ?: return super.dispatchKeyEvent(event)
             return super.dispatchKeyEvent(KeyEvent(event.downTime, event.eventTime, event.action, code,
@@ -2353,7 +3021,7 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
         keyCode: Int,
         event: KeyEvent
     ): Boolean {
-        if (editorOpen.value && !hasGuestPrompt()) return super.onKeyDown(keyCode, event)
+        if ((editorOpen.value || keymapOpen.value) && !hasGuestPrompt()) return super.onKeyDown(keyCode, event)
         // Let Android/Compose dispatch Back to the highest-priority BackHandler.
         // Consuming it with other menu keys leaves the pause sheet impossible to close.
         if (keyCode == KeyEvent.KEYCODE_BACK) return super.onKeyDown(keyCode, event)
@@ -2370,13 +3038,30 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
         }
         if (keyCode == KeyEvent.KEYCODE_BUTTON_MODE && !hasGuestPrompt()) {
             if (event.repeatCount == 0) {
-                if (menuState.value.open) backMenu() else openMenu()
+                when {
+                    saveStatesOpen.value -> {
+                        val cur = saveStatesState.value
+                        when {
+                            cur.isBusy -> Unit
+                            cur.isConfirmingDelete -> saveStatesState.value = cur.cancelDelete()
+                            else -> closeSaveStates(resumeGame = false)
+                        }
+                    }
+                    menuState.value.open -> backMenu()
+                    else -> openMenu(fromPad = true)
+                }
             }
             consumedMenuKeys.add(identity)
             return true
         }
 
         if (keyboardRequestState.value != null && keyboardKeyDown(keyCode, event)) {
+            consumedMenuKeys.add(identity)
+            return true
+        }
+
+        if (saveStatesOpen.value && !hasGuestPrompt()) {
+            saveStatesKeyDown(keyCode, event)
             consumedMenuKeys.add(identity)
             return true
         }
@@ -2389,6 +3074,7 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
                 (keyCode == KeyEvent.KEYCODE_BUTTON_L1 || keyCode == KeyEvent.KEYCODE_BUTTON_R1)
             ) {
                 if (event.repeatCount == 0) {
+                    menuPadNav.value = true
                     menuState.value = menuState.value.changePage(
                         if (keyCode == KeyEvent.KEYCODE_BUTTON_L1) -1 else 1
                     )
@@ -2424,6 +3110,9 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
                         event
                     )
 
+        // #97: the axis of an analog trigger carries it, not its key.
+        if (isAnalogTriggerKey(event)) return true
+
         // P2-P4 controllers play their own slot (I03); P1 continues below unchanged.
         val player = playerSlot(event.deviceId)
         if (player > 0) {
@@ -2433,6 +3122,9 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
 
         if (event.repeatCount == 0) {
             sentGuestKeys[identity] = gameKey
+            if (menuState.value.developer && glitchChord.onGuestKey(gameKey, true, SystemClock.elapsedRealtime())) {
+                captureGlitchSnapshot()
+            }
             session.keyEvent(
                 gameKey,
                 true,
@@ -2452,20 +3144,31 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
         keyCode: Int,
         event: KeyEvent
     ): Boolean {
-        if (editorOpen.value && !hasGuestPrompt()) return super.onKeyUp(keyCode, event)
+        if ((editorOpen.value || keymapOpen.value) && !hasGuestPrompt()) return super.onKeyUp(keyCode, event)
         val identity = keyIdentity(event)
-        if (xendroid.compose.gamepad.MenuButtons.direction(keyCode) != 0) navRepeat.release()
+        if (xendroid.compose.gamepad.MenuButtons.direction(keyCode) != 0) {
+            navRepeat.release()
+            if (saveStatesOpen.value) saveStatesGridRepeat.release()
+        }
         if (consumedMenuKeys.remove(identity)) return true
         val player = playerSlot(event.deviceId)
+        // #97: a press that came before the trigger's axis moved is the axis's now; its release
+        // would cut the trigger mid-travel.
+        if (isAnalogTriggerKey(event)) {
+            sentGuestKeys.remove(identity)?.let { triggerSent.adoptHeldKey(it) }
+            if (player > 0) slotInput.forget(player, identity)
+            return true
+        }
         if (player > 0 && slotInput.keyUp(player, identity)) return true
 
         sentGuestKeys.remove(identity)?.let { gameKey ->
+            glitchChord.onGuestKey(gameKey, false, SystemClock.elapsedRealtime())
             session.keyEvent(gameKey, false, KEY_VALUE_UNUSED)
             return true
         }
 
         if (
-            panelNav() != null &&
+            (panelNav() != null || saveStatesOpen.value) &&
             (
                 isPanelKey(keyCode) ||
                     consumeIfGamepad(event)
@@ -2502,27 +3205,32 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
      *  less latency (Bannerlator 3b08d65e); Android 11+. Key presses are never batched. */
     private fun applyUnbufferedInput() {
         if (Build.VERSION.SDK_INT >= 30) {
-            window.decorView.requestUnbufferedDispatch(if (unbufferedInput.value) InputDevice.SOURCE_CLASS_JOYSTICK else 0)
+            runCatching {
+                window?.decorView?.requestUnbufferedDispatch(if (unbufferedInput.value) InputDevice.SOURCE_CLASS_JOYSTICK else 0)
+            }.onFailure { Log.w(TAG, "Unbuffered joystick dispatch unavailable", it) }
         }
     }
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
         // Each touch gesture unbatched too, for the on-screen controls.
         if (unbufferedInput.value && event.actionMasked == MotionEvent.ACTION_DOWN) {
-            window.decorView.requestUnbufferedDispatch(event)
+            runCatching { window?.decorView?.requestUnbufferedDispatch(event) }
         }
         return super.dispatchTouchEvent(event)
     }
 
     override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
-        if (event.source and InputDevice.SOURCE_JOYSTICK == InputDevice.SOURCE_JOYSTICK &&
-            xendroid.compose.gamepad.TouchOverlayPresence.pushed(
-                event.getAxisValue(MotionEvent.AXIS_X), event.getAxisValue(MotionEvent.AXIS_Y),
-                event.getAxisValue(MotionEvent.AXIS_Z), event.getAxisValue(MotionEvent.AXIS_RZ),
-                event.getAxisValue(MotionEvent.AXIS_LTRIGGER), event.getAxisValue(MotionEvent.AXIS_RTRIGGER),
-                event.getAxisValue(MotionEvent.AXIS_BRAKE), event.getAxisValue(MotionEvent.AXIS_GAS),
-                event.getAxisValue(MotionEvent.AXIS_HAT_X), event.getAxisValue(MotionEvent.AXIS_HAT_Y))
-        ) noteControllerUse(event)
+        if (event.source and InputDevice.SOURCE_JOYSTICK == InputDevice.SOURCE_JOYSTICK) {
+            val axes = xendroid.compose.gamepad.AnalogTriggers.readPadAxes(event)
+            if (xendroid.compose.gamepad.PadPlay.plays(
+                    axes.lx, axes.ly, axes.rx, axes.ry, axes.lt, axes.rt, axes.hatX, axes.hatY)) {
+                claimPlayer(event.deviceId)
+            }
+            if (xendroid.compose.gamepad.TouchOverlayPresence.pushed(
+                    axes.lx, axes.ly, axes.rx, axes.ry, axes.lt, axes.rt, axes.hatX, axes.hatY)) {
+                noteControllerUse(event)
+            }
+        }
         return super.dispatchGenericMotionEvent(event)
     }
 
@@ -2534,141 +3242,91 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
     private fun onGenericMotion(
         event: MotionEvent
     ): Boolean {
-        if (editorOpen.value && !hasGuestPrompt()) return super.onGenericMotionEvent(event)
-        if (keyboardRequestState.value != null &&
-            event.source and InputDevice.SOURCE_JOYSTICK == InputDevice.SOURCE_JOYSTICK) {
+        val isJoystick = event.source and InputDevice.SOURCE_JOYSTICK == InputDevice.SOURCE_JOYSTICK
+        val axes = if (isJoystick) {
+            xendroid.compose.gamepad.AnalogTriggers.readPadAxes(event).also {
+                noteAnalogTriggers(event.deviceId, it)
+            }
+        } else null
+        if ((editorOpen.value || keymapOpen.value) && !hasGuestPrompt()) return super.onGenericMotionEvent(event)
+        if (keyboardRequestState.value != null && isJoystick) {
             keyboardHat(event)
             return true
         }
+        if (saveStatesOpen.value && !hasGuestPrompt()) {
+            if (isJoystick) saveStatesHat(event)
+            return true
+        }
         panelNav()?.let { nav ->
-            panelHat(
-                nav,
-                event
-            )
-
+            panelHat(nav, event)
             return true
         }
 
+        // #76: a controller that hasn't played sends nothing to the game yet.
+        if (isIdleController(event.deviceId)) return true
         val player = playerSlot(event.deviceId)
-        if (player > 0 && event.source and InputDevice.SOURCE_JOYSTICK == InputDevice.SOURCE_JOYSTICK) {
+        if (player > 0 && axes != null) {
             // Same axes and rules as P1 below; a D-pad that also sends keys has no hat here.
             val hat = isNonDpadSource(event)
-            slotInput.motion(player,
-                event.getAxisValue(MotionEvent.AXIS_X), event.getAxisValue(MotionEvent.AXIS_Y),
-                event.getAxisValue(MotionEvent.AXIS_Z), event.getAxisValue(MotionEvent.AXIS_RZ),
-                maxOf(event.getAxisValue(MotionEvent.AXIS_LTRIGGER), event.getAxisValue(MotionEvent.AXIS_BRAKE)),
-                maxOf(event.getAxisValue(MotionEvent.AXIS_RTRIGGER), event.getAxisValue(MotionEvent.AXIS_GAS)),
-                if (hat) event.getAxisValue(MotionEvent.AXIS_HAT_X) else 0f,
-                if (hat) event.getAxisValue(MotionEvent.AXIS_HAT_Y) else 0f)
+            slotInput.motion(
+                player,
+                axes.lx, axes.ly, axes.rx, axes.ry, axes.lt, axes.rt,
+                if (hat) axes.hatX else 0f,
+                if (hat) axes.hatY else 0f,
+                keyMap[KeyEvent.KEYCODE_BUTTON_L2], keyMap[KeyEvent.KEYCODE_BUTTON_R2],
+            )
             return true
         }
 
-        val hatHandled =
-            isNonDpadSource(event) &&
-                handleHat(event)
-
-        if (
-            event.source and
-                InputDevice.SOURCE_JOYSTICK !=
-                InputDevice.SOURCE_JOYSTICK
-        ) {
-            return hatHandled ||
-                super.onGenericMotionEvent(
-                    event
-                )
+        val hatHandled = isNonDpadSource(event) && handleHat(event)
+        if (axes == null) {
+            return hatHandled || super.onGenericMotionEvent(event)
         }
 
-        emitAxisPair(
-            event.getAxisValue(
-                MotionEvent.AXIS_X
-            ),
-            negKey = KC_LTHUMB_LEFT,
-            posKey = KC_LTHUMB_RIGHT,
-            invert = false
-        )
-
-        emitAxisPair(
-            event.getAxisValue(
-                MotionEvent.AXIS_Y
-            ),
-            negKey = KC_LTHUMB_UP,
-            posKey = KC_LTHUMB_DOWN,
-            invert = true
-        )
-
-        emitAxisPair(
-            event.getAxisValue(
-                MotionEvent.AXIS_Z
-            ),
-            negKey = KC_RTHUMB_LEFT,
-            posKey = KC_RTHUMB_RIGHT,
-            invert = false
-        )
-
-        emitAxisPair(
-            event.getAxisValue(
-                MotionEvent.AXIS_RZ
-            ),
-            negKey = KC_RTHUMB_UP,
-            posKey = KC_RTHUMB_DOWN,
-            invert = true
-        )
-
-        lTriggerDown =
-            emitTrigger(
-                maxOf(
-                    event.getAxisValue(
-                        MotionEvent.AXIS_LTRIGGER
-                    ),
-                    event.getAxisValue(
-                        MotionEvent.AXIS_BRAKE
-                    )
-                ),
-                KC_TRIGGER_L,
-                lTriggerDown
-            )
-
-        rTriggerDown =
-            emitTrigger(
-                maxOf(
-                    event.getAxisValue(
-                        MotionEvent.AXIS_RTRIGGER
-                    ),
-                    event.getAxisValue(
-                        MotionEvent.AXIS_GAS
-                    )
-                ),
-                KC_TRIGGER_R,
-                rTriggerDown
-            )
-
+        emitAxisPair(axes.lx, negKey = KC_LTHUMB_LEFT, posKey = KC_LTHUMB_RIGHT, invert = false, outerDeadzone = leftStickOuterDeadzone)
+        emitAxisPair(axes.ly, negKey = KC_LTHUMB_UP, posKey = KC_LTHUMB_DOWN, invert = true, outerDeadzone = leftStickOuterDeadzone)
+        emitAxisPair(axes.rx, negKey = KC_RTHUMB_LEFT, posKey = KC_RTHUMB_RIGHT, invert = false, outerDeadzone = rightStickOuterDeadzone)
+        emitAxisPair(axes.ry, negKey = KC_RTHUMB_UP, posKey = KC_RTHUMB_DOWN, invert = true, outerDeadzone = rightStickOuterDeadzone)
+        emitTriggers(axes.lt, axes.rt)
         return true
     }
 
-    private fun emitTrigger(
-        value: Float,
-        gameKey: Int,
-        wasDown: Boolean
-    ): Boolean {
-        val down =
-            value > 0.5f
-
-        if (down != wasDown) {
-            session.keyEvent(
-                gameKey,
-                down,
-                KEY_VALUE_UNUSED
-            )
+    /** #97: P1's trigger axes as [xendroid.compose.gamepad.AnalogTriggers]: the whole travel on the
+     *  guest's LT and RT (a threshold to a button lost the throttle and brake of racing games),
+     *  a press past half way on another button the mapping puts L2 or R2 on. */
+    private fun emitTriggers(lt: Float, rt: Float) {
+        for (out in triggerSent.changes(xendroid.compose.gamepad.AnalogTriggers.outputs(lt, rt,
+                keyMap[KeyEvent.KEYCODE_BUTTON_L2], keyMap[KeyEvent.KEYCODE_BUTTON_R2]))) {
+            session.keyEvent(out.key, out.pressed, out.value)
         }
-
-        return down
     }
+
+    private fun noteAnalogTriggers(deviceId: Int, axes: xendroid.compose.gamepad.PadAxes) {
+        val handoff = triggerKeys.onAxis(deviceId, axes.lt, axes.rt)
+        if (handoff != 0) {
+            val player = playerSlot(deviceId)
+            if (handoff and 1 != 0) forgetTriggerKey(deviceId, player, KeyEvent.KEYCODE_BUTTON_L2)
+            if (handoff and 2 != 0) forgetTriggerKey(deviceId, player, KeyEvent.KEYCODE_BUTTON_R2)
+        }
+    }
+
+    private fun forgetTriggerKey(deviceId: Int, player: Int, keyCode: Int) {
+        val id = (deviceId.toLong() shl 32) or (keyCode.toLong() and 0xffffffffL)
+        sentGuestKeys.remove(id)?.let { triggerSent.adoptHeldKey(it) }
+        if (player > 0) slotInput.forget(player, id)
+    }
+
+    /** #97, #118: while a trigger's analog axis is active, its companion L2/R2 key stays out of the guest;
+     *  once the axis is back at rest, digital L2/R2 presses work again immediately (e.g. Odin Digital mode). */
+    private fun isAnalogTriggerKey(event: KeyEvent): Boolean =
+        triggerKeys.isAxisActiveForKey(event.deviceId, event.keyCode)
 
     private fun emitAxisPair(
         axis: Float,
         negKey: Int,
         posKey: Int,
-        invert: Boolean
+        invert: Boolean,
+        outerDeadzone: Float = 0f,
     ) {
         val raw =
             if (invert) {
@@ -2677,15 +3335,7 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
                 axis
             }
 
-        val v =
-            if (
-                abs(raw) <
-                    AXIS_DEADZONE
-            ) {
-                0f
-            } else {
-                raw
-            }
+        val v = xendroid.compose.gamepad.StickRange.scaleAxis(raw, AXIS_DEADZONE, outerDeadzone)
 
         when {
             v < 0f -> {
@@ -2902,6 +3552,7 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
                 }
             )
         }
+        if (editorOpen.value || keymapOpen.value || saveStatesOpen.value) return null
 
         keyboardRequestState.value?.let {
             return PanelNav(
@@ -2975,18 +3626,21 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
     }
 
     /** Opens the in-game menu; it pauses the game when the player keeps "Pause when the menu opens" on (round 2). */
-    private fun openMenu() {
+    private fun openMenu(fromPad: Boolean = false) {
         gyroCamera.stop()
         if (menuState.value.open || hasGuestPrompt()) return
         releaseGuestInput()
+        menuPadNav.value = fromPad
         val pausedHere = pauseOnOpen.value && session.booted && !session.isPaused()
         if (pausedHere) session.pause()
         recordEvent("menu", if (pausedHere) "opened, guest paused" else "opened")
         menuPaused.value = session.isPaused()
         fpsLimitState.intValue = session.fpsLimit()
         presentationState.value = session.presentationState()
-        menuState.value = menuState.value.show(pausedHere)
+        menuState.value = menuState.value.copy(frameTrace = session.frameTraceAvailable()).show(pausedHere)
+        syncPerformanceHints()
         menuStatus.value = runCatching { buildMenuStatus() }.getOrDefault(emptyList())
+        menuClock.value = currentClockText()
         refreshFpsConfig()
         refreshDriverLine()
         refreshGameOwnKeys()
@@ -2998,17 +3652,23 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
     private fun closeMenuAndResume() {
         val resume = menuState.value.pausedByMenu || pausedByLifecycle
         menuState.value = menuState.value.hide()
+        menuPadNav.value = false
         recordEvent("menu", "closed")
         panelNavPrev = false
         panelNavNext = false
+        panelNavLeft = false
+        panelNavRight = false
         if (resume) {
             pausedByLifecycle = true
             resumeForLifecycle()
         }
         if (gyroEnabled.value && hasWindowFocus()) gyroCamera.start()
+        syncPerformanceHints()
+        wakeFastTick()
     }
 
     private fun backMenu() {
+        if (!menuState.value.open || editorOpen.value || keymapOpen.value || saveStatesOpen.value) return
         if (menuState.value.logPicker) menuState.value = menuState.value.closeLogs()
         else if (menuState.value.confirmingQuit) menuState.value = menuState.value.cancelQuit()
         else closeMenuAndResume()
@@ -3018,6 +3678,11 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
         if (quit && fpsConfig.value.saving) {
             Toast.makeText(this, getString(R.string.host_wait_config_save), Toast.LENGTH_SHORT).show()
         } else if (quit) {
+            bootGuardTitleId?.let { tid ->
+                lifecycleScope.launch(Dispatchers.IO) {
+                    runCatching { profileBootGuard.clearPending(tid) }
+                }
+            }
             runId?.let { id -> runCatching { xendroid.compose.sessions.SessionRuns.store().ending(id, "user exit") } }
             recordEvent("exit", "user exit")
             leave()
@@ -3029,6 +3694,7 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
         (if (Build.VERSION.SDK_INT >= 30) display?.refreshRate else windowManager.defaultDisplay.refreshRate) ?: 60f
 
     private fun frameGenerationNotes(state: PresentationState): List<String> {
+        if (zeroFgMode.value != ZeroFgMode.OFF) return listOf(zeroFgStatus())
         val hz = currentOutputHz()
         return if (state.requested && state.state == 2) {
             xendroid.compose.core.FrameGenerationReadout.running(lastGuestFps, generatedPerSecond,
@@ -3110,6 +3776,7 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
                 HudMetric.POWER -> stringResource(R.string.menu_chip_power)
                 HudMetric.BATTERY_LEVEL -> stringResource(R.string.menu_chip_charge)
                 HudMetric.BATTERY_TIME -> stringResource(R.string.menu_chip_battery_time)
+                HudMetric.CONTROLLER_BATTERY -> stringResource(R.string.menu_chip_controller_battery)
                 HudMetric.HOST_SUBMISSIONS -> "Vulkan"
                 else -> metric.label
             }
@@ -3121,8 +3788,8 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
             InGameAction.DISPLAY_MODE to MenuValue(options = listOf(R.string.menu_opt_fit, R.string.menu_opt_fill, R.string.menu_opt_stretch,
                 R.string.menu_opt_integer).map { stringResource(it) }, selected = presentation.displayMode.coerceAtLeast(0),
                 own = InGameChanges.DISPLAY_MODE in own),
-            InGameAction.SCALING_EFFECT to MenuValue(text = listOf(fromSettings, "Bilinear", "CAS", "FSR", "SGSR", "Lanczos", "CRT")
-                [(scalingEffect.intValue + 1).coerceIn(0, 6)], own = SCALING_KEY in own),
+            InGameAction.SCALING_EFFECT to MenuValue(text = listOf(fromSettings, "Bilinear", "CAS", "FSR", "SGSR", "Lanczos", "CRT", "SGSR1 Edge Direction")
+                [(scalingEffect.intValue + 1).coerceIn(0, 7)], own = SCALING_KEY in own),
             InGameAction.ANTIALIASING to MenuValue(text = when (image.antialiasing) {
                 0 -> off; 1 -> "FXAA"; 2 -> stringResource(R.string.menu_aa_fxaa_extreme); else -> fromSettings
             }, own = AA_KEY in own),
@@ -3140,6 +3807,7 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
             InGameAction.STRETCH to MenuValue(on = fullscreenStretchEnabled.value, text = stringResource(R.string.menu_t_stretch_note),
                 enabled = !fps.loading && !fps.saving && fps.error == null),
             InGameAction.EXTERNAL_DISPLAY to MenuValue(text = externalDisplayLabel.value ?: stringResource(R.string.tv_phone)),
+            InGameAction.SECONDARY_DASHBOARD to MenuValue(on = secondaryDashboardEnabled.value, text = stringResource(R.string.menu_t_secondary_dashboard_note)),
             InGameAction.TV_MARGIN to MenuValue(text = number.format(tvMargin.floatValue.toDouble()) + "%"),
             InGameAction.DRIVER_INFO to MenuValue(text = driverLine.value.let { (state, label) ->
                 when (state) {
@@ -3149,6 +3817,12 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
                     xendroid.compose.driver.DriverIdentity.InGame.OTHER_FOR_NEXT_START -> stringResource(R.string.menu_driver_next, label)
                 }
             }),
+            InGameAction.ZEROFG to MenuValue(options = listOf(off,
+                stringResource(R.string.menu_zerofg_reallyzero)),
+                selected = zeroFgMode.value.value, own = ZEROFG_KEY in own,
+                note = if (zeroFgMode.value != ZeroFgMode.OFF) zeroFgStatus() else null),
+            InGameAction.ZEROFG_MULTIPLIER to MenuValue(text = "x${zeroFgMultiplier.intValue}",
+                enabled = zeroFgMode.value != ZeroFgMode.OFF),
             InGameAction.WINFG to MenuValue(on = presentation.requested && presentation.engine == 0),
             InGameAction.WINFG_PRESET to MenuValue(text = stringResource(listOf(R.string.menu_preset_quality, R.string.menu_preset_balanced,
                 R.string.menu_preset_performance)[fgPreset.intValue.coerceIn(0, 2)])),
@@ -3183,6 +3857,7 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
                     1 -> "2×1"; 2 -> "1×2"; 3 -> "2×2"; else -> stringResource(R.string.menu_shading_rate_full) },
                 own = xendroid.compose.core.GpuLiveOption.SHADING_RATE.key in own, note = stringResource(R.string.menu_shading_rate_note)),
             InGameAction.SCREENSHOT to MenuValue(text = stringResource(R.string.menu_screenshot_note)),
+            InGameAction.CAPTURE_FRAME to MenuValue(text = stringResource(R.string.menu_capture_frame_note)),
             InGameAction.SUSTAINED_PERFORMANCE to MenuValue(on = sustainedMode.value, enabled = sustainedAvailable.value,
                 text = if (!sustainedAvailable.value) unavailable else null),
             InGameAction.PERFORMANCE_HINTS to MenuValue(on = performanceHints.requested, text = performanceHintsLabel.value),
@@ -3201,11 +3876,11 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
                 note = if (style.layout == xendroid.compose.core.HudLayout.VERTICAL) stringResource(R.string.menu_hud_position_note) else null),
             InGameAction.HUD_LOOK to MenuValue(options = listOf(stringResource(R.string.menu_opt_box), stringResource(R.string.menu_opt_outline),
                 stringResource(R.string.menu_opt_text)), selected = hudLook.value.ordinal),
-            InGameAction.HUD_SIZE to MenuValue(fraction = (hudScaleNow - xendroid.compose.core.HudPlacements.MIN_SCALE) / HUD_SCALE_SPAN, steps = 0,
+            InGameAction.HUD_SIZE to MenuValue(fraction = ((hudScaleNow - xendroid.compose.core.HudPlacements.MIN_SCALE) / HUD_SCALE_SPAN).coerceIn(0f, 1f), steps = 0,
                 text = percent.format(hudScaleNow.toDouble())),
-            InGameAction.HUD_OPACITY to MenuValue(fraction = style.opacity, steps = 0, text = percent.format(style.opacity.toDouble()),
+            InGameAction.HUD_OPACITY to MenuValue(fraction = style.opacity.coerceIn(0f, 1f), steps = 0, text = percent.format(style.opacity.toDouble()),
                 enabled = hudLook.value == xendroid.compose.core.HudLook.BOX),
-            InGameAction.HUD_COLORS to MenuValue(fraction = style.colors, steps = 0, text = percent.format(style.colors.toDouble())),
+            InGameAction.HUD_COLORS to MenuValue(fraction = style.colors.coerceIn(0f, 1f), steps = 0, text = percent.format(style.colors.toDouble())),
             // Controls
             InGameAction.TOUCH_CONTROLS to MenuValue(on = showTouchOverlay.value == true && !overlayHiddenByController.value, own = TOUCH_KEY in own),
             InGameAction.CONTROL_STYLE to MenuValue(options = listOf(stringResource(R.string.menu_opt_modern), stringResource(R.string.menu_opt_classic)),
@@ -3222,6 +3897,7 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
                         // U08: a controller with its own intensity says it.
                         "P${player.index + 1}" + (player.value?.let { rumbleSettings.value.perDevice[it] }?.let { " (${rumbleNames.getValue(it)})" } ?: "")
                     }.ifEmpty { stringResource(R.string.menu_no_controller) }),
+            InGameAction.KEY_MAPPING to MenuValue(text = stringResource(R.string.xd_km_sub)),
             InGameAction.PHONE_CONTROLLERS to MenuValue(text = phoneControllersLabel.value ?: stringResource(R.string.phone_ctl_off)),
             InGameAction.UNBUFFERED_INPUT to MenuValue(on = unbufferedInput.value),
             InGameAction.GYRO_CAMERA to MenuValue(on = gyroEnabled.value, enabled = gyroAvailable,
@@ -3235,7 +3911,11 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
                 stringResource(R.string.menu_high))[gyroSensitivity.intValue.coerceIn(0, 2)], enabled = gyroAvailable),
             InGameAction.GYRO_CALIBRATE to MenuValue(text = stringResource(R.string.menu_t_gyro_calibrate_note), enabled = gyroAvailable),
             // Session
-            InGameAction.VOLUME to MenuValue(fraction = audioVolume.intValue / 100f, steps = 0, text = "${audioVolume.intValue}%", own = VOLUME_KEY in own),
+            InGameAction.SAVE_STATES to MenuValue(
+                text = stringResource(R.string.menu_save_states_note),
+                enabled = bootedState.value,
+            ),
+            InGameAction.VOLUME to MenuValue(fraction = (audioVolume.intValue / 100f).coerceIn(0f, 1f), steps = 0, text = "${audioVolume.intValue}%", own = VOLUME_KEY in own),
             InGameAction.MUTE to MenuValue(on = audioVolume.intValue == 0),
             InGameAction.AUTO_SAVE to MenuValue(on = autoSave.value, text = if (autoSave.value)
                 stringResource(R.string.menu_t_autosave_on, loadingName ?: activeTitleState.value ?: stringResource(R.string.app_name)) else stringResource(R.string.menu_t_autosave_off)),
@@ -3267,6 +3947,7 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
             notes = notes, logSessions = menuLogSessions.value, savedChanges = if (autoSave.value) sessionChanges.intValue else 0,
             hudPreview = if (performanceOverlayEnabled.value) xendroid.compose.ui.ingame.HudPreview(hudDetail.value, hudMetrics.value, hudLook.value,
                 style, hudScaleNow) else null,
+            clock = menuClock.value.ifBlank { currentClockText() },
         )
     }
 
@@ -3288,8 +3969,18 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
             return
         }
         when (action) {
-            InGameAction.PERFORMANCE_HINTS -> performanceHints.requested = !performanceHints.requested
+            InGameAction.PERFORMANCE_HINTS -> {
+                performanceHints.requested = !performanceHints.requested
+                syncPerformanceHints()
+            }
             InGameAction.EXTERNAL_DISPLAY -> externalDisplay?.cycle()
+            InGameAction.SECONDARY_DASHBOARD -> {
+                val on = !secondaryDashboardEnabled.value
+                secondaryDashboardEnabled.value = on
+                getSharedPreferences(DISPLAY_SETTINGS_PREFS, MODE_PRIVATE).edit()
+                    .putBoolean("secondary_dashboard", on).apply()
+                dualScreenDashboard?.setEnabled(on)
+            }
             InGameAction.GYRO_CAMERA -> if (gyroCamera.available) {
                 gyroEnabled.value = !gyroEnabled.value
                 val on = gyroEnabled.value
@@ -3309,6 +4000,19 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
                     Toast.makeText(this, getString(R.string.host_phone_wait), Toast.LENGTH_SHORT).show()
                     return
                 }
+                // On Android 12+ (SDK >= 31), Bluetooth RFCOMM fallback needs runtime BLUETOOTH_CONNECT when no LAN is up.
+                if (phoneControllers.host == null &&
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                    !xendroid.compose.companion.CompanionBluetooth.hasConnectPermission(this) &&
+                    runCatching {
+                        xendroid.compose.companion.CompanionNetwork.choose(
+                            xendroid.compose.companion.CompanionNetwork.candidates()
+                        )
+                    }.getOrNull() == null
+                ) {
+                    btConnectPermLauncher.launch(android.Manifest.permission.BLUETOOTH_CONNECT)
+                    return
+                }
                 phoneControllers.toggle()
                 refreshPhoneControllers()
             }
@@ -3316,6 +4020,8 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
             InGameAction.MSAA_4X_AS_2X -> toggleGpuLive(xendroid.compose.core.GpuLiveOption.MSAA_4X_AS_2X)
             InGameAction.CUTOUT_TRANSPARENCY -> toggleGpuLive(xendroid.compose.core.GpuLiveOption.ALPHA_TO_COVERAGE_AS_TEST)
             InGameAction.SCREENSHOT -> takeScreenshot()
+            InGameAction.CAPTURE_FRAME -> captureFrame()
+            InGameAction.SAVE_STATES -> openSaveStates()
             InGameAction.SUSTAINED_PERFORMANCE -> {
                 val enabled = !sustainedMode.value
                 sustainedAvailable.value = sustainedPerformance(this, enabled)
@@ -3343,12 +4049,22 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
             InGameAction.LSFG -> runLsfg(action)
             InGameAction.WINFG -> runWinFg(action)
             InGameAction.EDIT_TOUCH_LAYOUT -> {
+                panelNavPrev = false; panelNavNext = false; panelNavLeft = false; panelNavRight = false
                 if (session.booted && !session.isPaused()) {
                     session.pause()
                     menuState.value = menuState.value.copy(pausedByMenu = true)
                 }
                 menuPaused.value = session.isPaused()
                 editorOpen.value = true
+            }
+            InGameAction.KEY_MAPPING -> {
+                panelNavPrev = false; panelNavNext = false; panelNavLeft = false; panelNavRight = false
+                if (session.booted && !session.isPaused()) {
+                    session.pause()
+                    menuState.value = menuState.value.copy(pausedByMenu = true)
+                }
+                menuPaused.value = session.isPaused()
+                keymapOpen.value = true
             }
             InGameAction.STRETCH -> {
                 if (fpsConfig.value.loading || fpsConfig.value.saving || fpsConfig.value.error != null) return
@@ -3430,6 +4146,7 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
     /** Round 2: a pill or a chip of the menu chosen by touch (or a choice's next by A). */
     private fun chooseMenuOption(action: InGameAction, index: Int) {
         when (action) {
+            InGameAction.ZEROFG -> setZeroFgMode(ZeroFgMode.fromValue(index))
             InGameAction.DISPLAY_MODE -> setDisplayMode(index.coerceIn(0, 3))
             InGameAction.FPS_LIMIT -> FPS_CHOICES.getOrNull(index)?.let(::setMenuFps)
             InGameAction.HUD_LAYOUT -> updateHudStyle { it.copy(layout = xendroid.compose.core.HudLayout.entries[index.coerceIn(0, 1)]) }
@@ -3474,6 +4191,7 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
     }
 
     private fun choiceIndex(action: InGameAction): Int = when (action) {
+        InGameAction.ZEROFG -> zeroFgMode.value.value
         InGameAction.DISPLAY_MODE -> presentationState.value.displayMode.coerceIn(0, 3)
         InGameAction.FPS_LIMIT -> FPS_CHOICES.indexOf(fpsLimitState.intValue).coerceAtLeast(0)
         InGameAction.HUD_LAYOUT -> hudStyle.value.layout.ordinal
@@ -3485,6 +4203,7 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
     }
 
     private fun choiceCount(action: InGameAction): Int = when (action) {
+        InGameAction.ZEROFG -> 3
         InGameAction.DISPLAY_MODE -> 4
         InGameAction.FPS_LIMIT -> FPS_CHOICES.size
         InGameAction.HUD_STYLE -> HUD_DETAILS.size
@@ -3494,6 +4213,7 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
 
     private fun toggleOn(action: InGameAction): Boolean = when (action) {
         InGameAction.STRETCH -> fullscreenStretchEnabled.value
+        InGameAction.SECONDARY_DASHBOARD -> secondaryDashboardEnabled.value
         InGameAction.WINFG -> presentationState.value.let { it.requested && it.engine == 0 }
         InGameAction.LSFG -> presentationState.value.let { it.requested && it.engine == 1 }
         InGameAction.SUSTAINED_PERFORMANCE -> sustainedMode.value
@@ -3536,7 +4256,7 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
             InGameAction.SHADING_RATE -> setGpuLive(xendroid.compose.core.GpuLiveOption.SHADING_RATE, around((0..3).toList(), gpuValue(xendroid.compose.core.GpuLiveOption.SHADING_RATE)))
             InGameAction.SCALING_EFFECT -> {
                 rememberLive(SCALING_KEY, scalingEffect.intValue)
-                scalingEffect.intValue = around((-1..5).toList(), scalingEffect.intValue)
+                scalingEffect.intValue = around((-1..6).toList(), scalingEffect.intValue)
                 session.setScalingEffect(scalingEffect.intValue)
                 keepChange(SCALING_KEY, xendroid.compose.core.ImageTuning.scalingValue(scalingEffect.intValue))
             }
@@ -3584,6 +4304,7 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
                 val rumble = rumbleSettings.value.default
                 saveControlOptions { it.copy(rumble = rumble) }
                 stopRumble()
+                wakeFastTick()
             }
             InGameAction.SPLIT_SCREEN -> lifecycleScope.launch {
                 // Saved with the touch controls (as the editor's "Split screen"): off, at a fold, always.
@@ -3594,12 +4315,48 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
                     }
                 }.onFailure { Log.w(TAG, "Saving the split screen mode failed", it) }
             }
+            InGameAction.ZEROFG_MULTIPLIER -> {
+                val next = if (zeroFgMultiplier.intValue >= 4) 2 else zeroFgMultiplier.intValue + 1
+                zeroFgMultiplier.intValue = next
+                session.setZeroFgMultiplier(next)
+                rememberLive("Vulkan|zerofg_multiplier", null)
+                keepChange("Vulkan|zerofg_multiplier", next.toString())
+                recordEvent("zerofg", "multiplier x$next requested")
+            }
             InGameAction.WINFG_PRESET -> {
                 fgPreset.intValue = around(listOf(0, 1, 2), fgPreset.intValue)
                 runWinFg(action)
             }
             InGameAction.LSFG_MULTIPLIER, InGameAction.LSFG_TARGET -> runLsfg(action)
             else -> {}
+        }
+    }
+
+    private fun zeroFgStatus(): String {
+        val name = getString(if (zeroFgMode.value == ZeroFgMode.REALLY_ZERO)
+            R.string.menu_zerofg_reallyzero else R.string.menu_zerofg_zero)
+        return getString(if (zeroFgActive.value) R.string.menu_zerofg_active else R.string.menu_zerofg_requested, name)
+    }
+
+    /** The render thread owns draining and switching engines; this only publishes the request. */
+    private fun setZeroFgMode(mode: ZeroFgMode, keep: Boolean = true) {
+        if (keep) rememberLive(ZEROFG_KEY, session.zeroFgMode())
+        if (mode != ZeroFgMode.OFF) {
+            restoreGenerationCap()
+            releaseFrameGenerationRefresh()
+        }
+        session.setZeroFgMode(mode)
+        zeroFgMode.value = session.zeroFgMode()
+        presentationState.value = session.presentationState()
+        if (keep) keepChange(ZEROFG_KEY, mode.key)
+        recordEvent("zerofg", "${mode.key} requested")
+    }
+
+    private fun noteZeroFgStoppedForLegacy(previous: ZeroFgMode, enabled: Boolean) {
+        zeroFgMode.value = session.zeroFgMode()
+        if (enabled && previous != ZeroFgMode.OFF) {
+            rememberLive(ZEROFG_KEY, previous)
+            keepChange(ZEROFG_KEY, ZeroFgMode.OFF.key)
         }
     }
 
@@ -3636,7 +4393,9 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
             plan != null -> prepareExactCap(plan.cap)
             else -> prepareGenerationCap(hz, lsfgMultiplier.intValue)
         }
+        val previousZeroFgMode = session.zeroFgMode()
         session.setLsfg(enabled, cache, hz, lsfgMultiplier.intValue)
+        noteZeroFgStoppedForLegacy(previousZeroFgMode, enabled)
         if (enabled) recordEvent("lsfg", plan?.let { "target ${it.target}/s: ${it.multiplier}x from ${it.cap} FPS" }
             ?: "${lsfgMultiplier.intValue}x by hand")
         presentationState.value = session.presentationState()
@@ -3649,7 +4408,9 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
         val enabled = if (action == InGameAction.WINFG) !(state.requested && state.engine == 0) else state.requested
         val hz = if (enabled) frameGenerationRefresh(guestFpsNow() * 2) else currentOutputHz()
         if (enabled) prepareGenerationCap(hz) else { restoreGenerationCap(); releaseFrameGenerationRefresh() }
+        val previousZeroFgMode = session.zeroFgMode()
         session.setFrameGeneration(enabled, fgPreset.intValue, hz)
+        noteZeroFgStoppedForLegacy(previousZeroFgMode, enabled)
         presentationState.value = session.presentationState()
     }
 
@@ -3693,6 +4454,7 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
         generationCap.forget()
         fpsLimitState.intValue = fps
         session.setFpsLimit(fps)
+        syncPerformanceHints()
         keepChange(FPS_KEY, fps.toString())
     }
 
@@ -3718,8 +4480,32 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
 
     /** The HUD's chips in the menu: its metrics, then the FPS graph (null), then (developer) Vulkan submissions. */
     private fun hudChipMetrics(): List<HudMetric?> = listOf(HudMetric.CPU, HudMetric.GPU, HudMetric.RAM, HudMetric.GPU_MEMORY,
-        HudMetric.BATTERY_TEMPERATURE, HudMetric.SOC_TEMPERATURE, HudMetric.POWER, HudMetric.BATTERY_LEVEL, HudMetric.BATTERY_TIME, null) +
+        HudMetric.BATTERY_TEMPERATURE, HudMetric.SOC_TEMPERATURE, HudMetric.POWER, HudMetric.BATTERY_LEVEL, HudMetric.BATTERY_TIME,
+        HudMetric.CONTROLLER_BATTERY, null) +
         if (menuState.value.developer) listOf(HudMetric.HOST_SUBMISSIONS) else emptyList()
+
+    private fun captureGlitchSnapshot() {
+        val snap = glitchRecorder.snapshot()
+        val tid = activeTitleState.value
+        val name = loadingName
+        val gpu = session.activeGpuLabel()
+        val nowEpoch = System.currentTimeMillis()
+        recordEvent("glitch", "6s diagnostic snapshot captured (${snap.size} samples)", flush = true)
+        maybeVibrate()
+        Toast.makeText(this, getString(R.string.host_glitch_saved), Toast.LENGTH_SHORT).show()
+        lifecycleScope.launch(Dispatchers.IO) {
+            runCatching {
+                GlitchRecorder.writeSnapshot(
+                    dir = java.io.File(filesDir, "glitch_reports"),
+                    titleId = tid,
+                    gameName = name,
+                    gpuLabel = gpu,
+                    capturedAtEpochMs = nowEpoch,
+                    samples = snap,
+                )
+            }.onFailure { Log.w(TAG, "Writing 6s glitch snapshot failed", it) }
+        }
+    }
 
     private fun toggleHudChip(index: Int) {
         val chips = hudChipMetrics()
@@ -3858,6 +4644,7 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
 
     private fun restoreLive(key: String, value: Any?) {
         when (key) {
+            ZEROFG_KEY -> (value as? ZeroFgMode)?.let { setZeroFgMode(it, keep = false) }
             FPS_KEY -> (value as? Int)?.let { generationCap.forget(); session.setFpsLimit(it); fpsLimitState.intValue = session.fpsLimit() }
             SCALING_KEY -> (value as? Int)?.let { scalingEffect.intValue = it; session.setScalingEffect(it) }
             IMAGE_LIVE -> (value as? xendroid.compose.core.ImageTuning)?.let { imageTuning.value = it; session.setImageTuning(it) }
@@ -3902,6 +4689,16 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
                     getString(if (saved) R.string.host_screenshot_saved else R.string.host_screenshot_failed), Toast.LENGTH_SHORT).show()
             }
         }, android.os.Handler(mainLooper))
+    }
+
+    /** The diagnostic build's "Capture frame": the menu closes and the game's next frame goes to a
+     *  trace in the traces folder (the core logs when it is written). */
+    private fun captureFrame() {
+        closeMenuAndResume()
+        val requested = session.requestFrameTrace()
+        recordEvent("trace", if (requested) "frame trace requested" else "frame trace refused")
+        Toast.makeText(this, getString(if (requested) R.string.host_frame_trace_requested else R.string.host_frame_trace_failed),
+            Toast.LENGTH_LONG).show()
     }
 
     private fun saveScreenshot(bitmap: android.graphics.Bitmap) {
@@ -4014,10 +4811,9 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
         for (code in KC_LTHUMB_LEFT..KC_RTHUMB_DOWN) {
             if (axisPressed[code]) emitAxis(code, false, 0)
         }
-        if (lTriggerDown) session.keyEvent(KC_TRIGGER_L, false, KEY_VALUE_UNUSED)
-        if (rTriggerDown) session.keyEvent(KC_TRIGGER_R, false, KEY_VALUE_UNUSED)
-        lTriggerDown = false
-        rTriggerDown = false
+        // The triggers, or the buttons the mapping puts them on (#97).
+        triggerSent.releaseAll().forEach { session.keyEvent(it.key, false, it.value) }
+        triggerKeys.clear()
         if (hatLeft) session.keyEvent(KC_DPAD_LEFT, false, KEY_VALUE_UNUSED)
         if (hatRight) session.keyEvent(KC_DPAD_RIGHT, false, KEY_VALUE_UNUSED)
         if (hatUp) session.keyEvent(KC_DPAD_UP, false, KEY_VALUE_UNUSED)
@@ -4028,6 +4824,8 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
         hatDown = false
         panelNavPrev = false
         panelNavNext = false
+        panelNavLeft = false
+        panelNavRight = false
         slotInput.releaseAll()
         stopRumble()
     }
@@ -4072,8 +4870,10 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
                 true
             }
             xendroid.compose.gamepad.MenuButtons.Intent.CONFIRM -> {
+                val inMenu = menuState.value.open && !hasGuestPrompt()
+                if (inMenu) menuPadNav.value = true
                 nav.activate(
-                    if (menuState.value.open && !hasGuestPrompt()) menuState.value.selected
+                    if (inMenu) menuState.value.selected
                     else panelSelectedState.intValue
                 )
                 true
@@ -4088,9 +4888,11 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
 
     /** The menu is open on its rows (not asking to quit or for a log): ←→ adjust there. */
     private fun menuRowsActive(): Boolean =
-        menuState.value.open && !hasGuestPrompt() && !menuState.value.confirmingQuit && !menuState.value.logPicker
+        menuState.value.open && !editorOpen.value && !keymapOpen.value && !saveStatesOpen.value &&
+            !hasGuestPrompt() && !menuState.value.confirmingQuit && !menuState.value.logPicker
 
     private fun adjustSelectedRow(delta: Int) {
+        menuPadNav.value = true
         menuState.value.action?.let { adjustMenuAction(it, delta) }
     }
 
@@ -4121,6 +4923,7 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
             if (up != panelNavPrev) { panelNavPrev = up; if (up && navRepeat.press(-1, now)) movePanelSelection(nav, -1) }
             if (down != panelNavNext) { panelNavNext = down; if (down && navRepeat.press(1, now)) movePanelSelection(nav, 1) }
             if (!panelNavPrev && !panelNavNext && !panelNavLeft && !panelNavRight) navRepeat.release()
+            else wakeFastTick()
             return
         }
         val y =
@@ -4157,6 +4960,7 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
             if (next && navRepeat.press(1, SystemClock.uptimeMillis())) movePanelSelection(nav, 1)
         }
         if (!panelNavPrev && !panelNavNext) navRepeat.release()
+        else wakeFastTick()
     }
 
     private fun movePanelSelection(
@@ -4166,6 +4970,7 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
         if (nav.count <= 0) return
 
         if (menuState.value.open && !hasGuestPrompt()) {
+            menuPadNav.value = true
             menuState.value = menuState.value.move(delta)
             return
         }
@@ -4195,6 +5000,7 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
 
         messageBoxRequestState.value =
             null
+        surfaceView?.requestFocus()
     }
 
     private fun chooseDisc(
@@ -4213,6 +5019,7 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
 
         discRequestState.value =
             null
+        surfaceView?.requestFocus()
     }
 
     private fun cancelDisc() {
@@ -4228,6 +5035,7 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
 
         discRequestState.value =
             null
+        surfaceView?.requestFocus()
     }
 
     private fun isControllerEvent(event: KeyEvent): Boolean =
@@ -4290,8 +5098,11 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
         if (direction == gridHatDirection) return
         gridHatDirection = direction
         gridRepeat.release()
-        if (direction != 4 && gridRepeat.press(direction, SystemClock.uptimeMillis())) {
-            keyboardGrid.value = keyboardGrid.value.move(dx, dy)
+        if (direction != 4) {
+            if (gridRepeat.press(direction, SystemClock.uptimeMillis())) {
+                keyboardGrid.value = keyboardGrid.value.move(dx, dy)
+            }
+            wakeFastTick()
         }
     }
 
@@ -4311,6 +5122,7 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
 
         keyboardRequestState.value =
             null
+        surfaceView?.requestFocus()
     }
 
     private fun cancelKeyboard() {
@@ -4326,7 +5138,458 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
 
         keyboardRequestState.value =
             null
+        surfaceView?.requestFocus()
     }
+
+    // ---- XSAV v3 Save States overlay orchestration & host-driven 2D gamepad navigation ----
+
+    private fun Emulator.XsavInfo.toSlotMetadata(): XsavSlotMetadata = XsavSlotMetadata(
+        formatVersion = formatVersion,
+        titleId = titleId?.takeIf { it.isNotBlank() },
+        savedTimestampUnix = savedTimestampUnix,
+        totalSizeBytes = totalSize,
+        relocatableJitStacks = relocatable,
+        buildTag = buildTag.orEmpty(),
+    )
+
+    private fun XsavStatus.toOpStatus(): SaveStateOpStatus = SaveStateOpStatus.fromCode(code)
+
+    private fun saveStateSlotLabel(slotIndex: Int): String =
+        if (slotIndex == SaveStateRepository.QUICK_SLOT_INDEX) getString(R.string.savestate_slot_quick)
+        else getString(R.string.savestate_slot_numbered, slotIndex)
+
+    private fun openSaveStates() {
+        panelNavPrev = false
+        panelNavNext = false
+        panelNavLeft = false
+        panelNavRight = false
+        saveStatesHatDirection = 4
+        saveStatesGridRepeat.release()
+        if (session.booted && !session.isPaused()) {
+            session.pause()
+            menuState.value = menuState.value.copy(pausedByMenu = true)
+        }
+        menuPaused.value = session.isPaused()
+        val tid = SaveStateRepository.normalizeTitleId(activeTitleState.value ?: session.activeTitleId())
+        saveStatesState.value = saveStatesState.value.copy(
+            titleId = tid,
+            gameName = loadingName,
+            confirmDeleteSlot = null,
+            confirmDeleteButton = 0,
+            banner = null,
+        )
+        saveStatesOpen.value = true
+        refreshSaveStates(clearBanner = true)
+    }
+
+    private fun closeSaveStates(resumeGame: Boolean = false) {
+        if (saveStatesState.value.isBusy) return
+        saveStatesHatDirection = 4
+        saveStatesGridRepeat.release()
+        saveStatesState.value = saveStatesState.value.cancelDelete()
+        saveStatesOpen.value = false
+        if (resumeGame) closeMenuAndResume()
+    }
+
+    private fun refreshSaveStates(clearBanner: Boolean = false) {
+        if (saveStatesState.value.isBusy) return
+        saveStatesState.value = saveStatesState.value.copy(
+            busy = SaveStateBusyOp(SaveStateBusyKind.REFRESHING),
+            banner = if (clearBanner) null else saveStatesState.value.banner,
+        )
+        lifecycleScope.launch {
+            try {
+                val snapshot = withContext(Dispatchers.IO) {
+                    val tid = SaveStateRepository.normalizeTitleId(activeTitleState.value ?: session.activeTitleId())
+                    val canSave = session.canSaveState().toOpStatus()
+                    val hasUndo = session.hasUndoState()
+                    val slots = if (tid != null) saveStateRepository.listSlots(tid) else emptyList()
+                    SaveStatesRefreshSnapshot(tid, canSave, hasUndo, slots)
+                }
+                if (isFinishing || isDestroyed) return@launch
+                val cur = saveStatesState.value
+                val clampedSelection = if (snapshot.slots.isEmpty()) 0
+                else cur.selectedSlot.coerceIn(0, snapshot.slots.lastIndex)
+                saveStatesState.value = cur.copy(
+                    titleId = snapshot.titleId,
+                    gameName = loadingName,
+                    slots = snapshot.slots,
+                    selectedSlot = clampedSelection,
+                    canSaveStatus = snapshot.canSaveStatus,
+                    hasUndo = snapshot.hasUndo,
+                    busy = null,
+                    banner = if (clearBanner) null else cur.banner,
+                )
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                Log.w(TAG, "Refreshing save states failed", t)
+                if (!isFinishing && !isDestroyed) {
+                    saveStatesState.value = saveStatesState.value.copy(
+                        busy = null,
+                        banner = SaveStateBanner(R.string.savestate_err_io, isError = true),
+                    )
+                }
+            }
+        }
+    }
+
+    private fun saveToSelectedSlot() {
+        val cur = saveStatesState.value
+        if (!cur.canSaveSelected) return
+        val tid = cur.titleId ?: return
+        val slot = cur.currentSlot ?: return
+        val slotIndex = slot.index
+        saveStatesState.value = cur.copy(
+            busy = SaveStateBusyOp(SaveStateBusyKind.SAVING, slotIndex),
+            confirmDeleteSlot = null,
+            confirmDeleteButton = 0,
+            banner = null,
+        )
+        lifecycleScope.launch {
+            try {
+                // Step A: capture 320x180 WebP from the active Vulkan output surface (null is non-fatal).
+                val captureView = externalDisplay?.outputSurfaceView ?: surfaceView
+                val webpBytes = SurfaceThumbnailCapturer.captureWebp(
+                    surfaceView = captureView,
+                    surfaceAvailable = surfaceAvailable,
+                )
+                // Step B & C: execute XSAV save on Dispatchers.IO; write/clean .webp ONLY if saveState() == OK.
+                val result = withContext(Dispatchers.IO) {
+                    val target = saveStateRepository.prepareSaveTarget(tid, slotIndex)
+                    val status = if (target == null) {
+                        SaveStateOpStatus.INVALID_PATH
+                    } else {
+                        session.saveState(target.xsavFile.absolutePath).toOpStatus()
+                    }
+                    if (status.isOk) {
+                        if (webpBytes != null) {
+                            saveStateRepository.writeThumbnailAtomic(tid, slotIndex, webpBytes)
+                        } else {
+                            saveStateRepository.deleteThumbnail(tid, slotIndex)
+                        }
+                    }
+                    SaveStateOpRefreshResult(
+                        status = status,
+                        canSaveStatus = session.canSaveState().toOpStatus(),
+                        hasUndo = session.hasUndoState(),
+                        slots = saveStateRepository.listSlots(tid),
+                    )
+                }
+                if (isFinishing || isDestroyed) return@launch
+                val label = saveStateSlotLabel(slotIndex)
+                recordEvent("savestate", "save slot $slotIndex: ${result.status}")
+                val msgRes = SaveStateStatusMapper.messageRes(result.status, SaveStateOpKind.SAVE)
+                val arg = if (result.status.isOk) label else null
+                saveStatesState.value = saveStatesState.value.copy(
+                    slots = result.slots,
+                    canSaveStatus = result.canSaveStatus,
+                    hasUndo = result.hasUndo,
+                    busy = null,
+                    banner = SaveStateBanner(msgRes, arg = arg, isError = !result.status.isOk),
+                )
+                if (result.status.isOk) {
+                    Toast.makeText(this@EmulatorHostActivity, getString(msgRes, label), Toast.LENGTH_SHORT).show()
+                }
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                Log.w(TAG, "Saving state to slot $slotIndex failed", t)
+                if (!isFinishing && !isDestroyed) {
+                    saveStatesState.value = saveStatesState.value.copy(
+                        busy = null,
+                        banner = SaveStateBanner(R.string.savestate_err_io, isError = true),
+                    )
+                }
+            }
+        }
+    }
+
+    private fun loadSelectedSlot() {
+        val cur = saveStatesState.value
+        if (!cur.canLoadSelected) return
+        val tid = cur.titleId ?: return
+        val slot = cur.currentSlot ?: return
+        val slotIndex = slot.index
+        saveStatesState.value = cur.copy(
+            busy = SaveStateBusyOp(SaveStateBusyKind.LOADING, slotIndex),
+            confirmDeleteSlot = null,
+            confirmDeleteButton = 0,
+            banner = null,
+        )
+        lifecycleScope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    val target = saveStateRepository.resolveSlotFiles(tid, slotIndex)
+                    val status = if (target == null || !target.xsavFile.isFile) {
+                        SaveStateOpStatus.INVALID_PATH
+                    } else {
+                        session.restoreState(target.xsavFile.absolutePath).toOpStatus()
+                    }
+                    SaveStateOpRefreshResult(
+                        status = status,
+                        canSaveStatus = session.canSaveState().toOpStatus(),
+                        hasUndo = session.hasUndoState(),
+                        slots = saveStateRepository.listSlots(tid),
+                    )
+                }
+                if (isFinishing || isDestroyed) return@launch
+                val label = saveStateSlotLabel(slotIndex)
+                recordEvent("savestate", "load slot $slotIndex: ${result.status}")
+                if (result.status.isOk) {
+                    saveStatesState.value = saveStatesState.value.copy(
+                        slots = result.slots,
+                        canSaveStatus = result.canSaveStatus,
+                        hasUndo = result.hasUndo,
+                        busy = null,
+                        banner = null,
+                    )
+                    Toast.makeText(
+                        this@EmulatorHostActivity,
+                        getString(R.string.savestate_ok_loaded, label),
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                    closeSaveStates(resumeGame = true)
+                } else {
+                    val msgRes = SaveStateStatusMapper.messageRes(result.status, SaveStateOpKind.LOAD)
+                    saveStatesState.value = saveStatesState.value.copy(
+                        slots = result.slots,
+                        canSaveStatus = result.canSaveStatus,
+                        hasUndo = result.hasUndo,
+                        busy = null,
+                        banner = SaveStateBanner(msgRes, isError = true),
+                    )
+                }
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                Log.w(TAG, "Loading state from slot $slotIndex failed", t)
+                if (!isFinishing && !isDestroyed) {
+                    saveStatesState.value = saveStatesState.value.copy(
+                        busy = null,
+                        banner = SaveStateBanner(R.string.savestate_err_io, isError = true),
+                    )
+                }
+            }
+        }
+    }
+
+    private fun undoLastSaveStateLoad() {
+        val cur = saveStatesState.value
+        if (!cur.canUndoNow) return
+        val tid = cur.titleId ?: return
+        saveStatesState.value = cur.copy(
+            busy = SaveStateBusyOp(SaveStateBusyKind.UNDOING),
+            confirmDeleteSlot = null,
+            confirmDeleteButton = 0,
+            banner = null,
+        )
+        lifecycleScope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    val status = session.undoRestore().toOpStatus()
+                    SaveStateOpRefreshResult(
+                        status = status,
+                        canSaveStatus = session.canSaveState().toOpStatus(),
+                        hasUndo = session.hasUndoState(),
+                        slots = saveStateRepository.listSlots(tid),
+                    )
+                }
+                if (isFinishing || isDestroyed) return@launch
+                recordEvent("savestate", "undo load: ${result.status}")
+                if (result.status.isOk) {
+                    saveStatesState.value = saveStatesState.value.copy(
+                        slots = result.slots,
+                        canSaveStatus = result.canSaveStatus,
+                        hasUndo = result.hasUndo,
+                        busy = null,
+                        banner = null,
+                    )
+                    Toast.makeText(
+                        this@EmulatorHostActivity,
+                        getString(R.string.savestate_ok_undone),
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                    closeSaveStates(resumeGame = true)
+                } else {
+                    val msgRes = SaveStateStatusMapper.messageRes(result.status, SaveStateOpKind.UNDO)
+                    saveStatesState.value = saveStatesState.value.copy(
+                        slots = result.slots,
+                        canSaveStatus = result.canSaveStatus,
+                        hasUndo = result.hasUndo,
+                        busy = null,
+                        banner = SaveStateBanner(msgRes, isError = true),
+                    )
+                }
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                Log.w(TAG, "Undoing last save state load failed", t)
+                if (!isFinishing && !isDestroyed) {
+                    saveStatesState.value = saveStatesState.value.copy(
+                        busy = null,
+                        banner = SaveStateBanner(R.string.savestate_err_io, isError = true),
+                    )
+                }
+            }
+        }
+    }
+
+    private fun confirmDeleteSaveState() {
+        val cur = saveStatesState.value
+        if (cur.isBusy) return
+        val tid = cur.titleId ?: return
+        val slotIndex = cur.confirmDeleteSlot ?: return
+        saveStatesState.value = cur.copy(
+            busy = SaveStateBusyOp(SaveStateBusyKind.DELETING, slotIndex),
+            confirmDeleteSlot = null,
+            confirmDeleteButton = 0,
+            banner = null,
+        )
+        lifecycleScope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    val deleted = saveStateRepository.deleteSlot(tid, slotIndex)
+                    SaveStateOpRefreshResult(
+                        status = if (deleted) SaveStateOpStatus.OK else SaveStateOpStatus.IO_OR_INTERNAL_ERROR,
+                        canSaveStatus = session.canSaveState().toOpStatus(),
+                        hasUndo = session.hasUndoState(),
+                        slots = saveStateRepository.listSlots(tid),
+                    )
+                }
+                if (isFinishing || isDestroyed) return@launch
+                val label = saveStateSlotLabel(slotIndex)
+                recordEvent("savestate", "delete slot $slotIndex: ${result.status}")
+                val banner = if (result.status.isOk) {
+                    SaveStateBanner(R.string.savestate_deleted, arg = label, isError = false)
+                } else {
+                    SaveStateBanner(R.string.savestate_err_io, isError = true)
+                }
+                saveStatesState.value = saveStatesState.value.copy(
+                    slots = result.slots,
+                    canSaveStatus = result.canSaveStatus,
+                    hasUndo = result.hasUndo,
+                    busy = null,
+                    banner = banner,
+                )
+                if (result.status.isOk) {
+                    Toast.makeText(
+                        this@EmulatorHostActivity,
+                        getString(R.string.savestate_deleted, label),
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                Log.w(TAG, "Deleting save state slot $slotIndex failed", t)
+                if (!isFinishing && !isDestroyed) {
+                    saveStatesState.value = saveStatesState.value.copy(
+                        busy = null,
+                        banner = SaveStateBanner(R.string.savestate_err_io, isError = true),
+                    )
+                }
+            }
+        }
+    }
+
+    private fun stepSaveStatesDirection(dx: Int, dy: Int) {
+        val cur = saveStatesState.value
+        if (cur.isBusy) return
+        if (cur.isConfirmingDelete) {
+            val delta = when {
+                dx != 0 -> dx
+                dy != 0 -> dy
+                else -> 0
+            }
+            if (delta != 0) saveStatesState.value = cur.moveConfirm(delta)
+            return
+        }
+        saveStatesState.value = cur.moveGrid(dx, dy, saveStatesColumns)
+    }
+
+    private fun saveStatesKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        val cur = saveStatesState.value
+        if (cur.isBusy) return true
+        val step = when (keyCode) {
+            KeyEvent.KEYCODE_DPAD_UP -> 0 to -1
+            KeyEvent.KEYCODE_DPAD_DOWN -> 0 to 1
+            KeyEvent.KEYCODE_DPAD_LEFT -> -1 to 0
+            KeyEvent.KEYCODE_DPAD_RIGHT -> 1 to 0
+            else -> null
+        }
+        if (step != null) {
+            if (event.repeatCount == 0) saveStatesGridRepeat.release()
+            if (saveStatesGridRepeat.press(keyCode, event.eventTime)) {
+                stepSaveStatesDirection(step.first, step.second)
+            }
+            return true
+        }
+        if (event.repeatCount > 0) return true
+        if (cur.isConfirmingDelete) {
+            when (xendroid.compose.gamepad.MenuButtons.intentOf(keyCode, swapConfirm)) {
+                xendroid.compose.gamepad.MenuButtons.Intent.CONFIRM -> {
+                    if (cur.confirmDeleteButton == 1) confirmDeleteSaveState()
+                    else saveStatesState.value = cur.cancelDelete()
+                }
+                xendroid.compose.gamepad.MenuButtons.Intent.CANCEL -> {
+                    saveStatesState.value = cur.cancelDelete()
+                }
+                else -> Unit
+            }
+            return true
+        }
+        when (keyCode) {
+            KeyEvent.KEYCODE_BUTTON_X -> if (cur.canSaveSelected) saveToSelectedSlot()
+            KeyEvent.KEYCODE_BUTTON_Y -> if (cur.canUndoNow) undoLastSaveStateLoad()
+            KeyEvent.KEYCODE_BUTTON_L1,
+            KeyEvent.KEYCODE_BUTTON_R1,
+            KeyEvent.KEYCODE_DEL,
+            KeyEvent.KEYCODE_FORWARD_DEL -> {
+                if (cur.canDeleteSelected) saveStatesState.value = cur.askDeleteSelected()
+            }
+            else -> when (xendroid.compose.gamepad.MenuButtons.intentOf(keyCode, swapConfirm)) {
+                xendroid.compose.gamepad.MenuButtons.Intent.CONFIRM -> {
+                    if (cur.canLoadSelected) loadSelectedSlot()
+                    else if (cur.canSaveSelected) saveToSelectedSlot()
+                }
+                xendroid.compose.gamepad.MenuButtons.Intent.CANCEL -> closeSaveStates(resumeGame = false)
+                else -> Unit
+            }
+        }
+        return true
+    }
+
+    private fun saveStatesHat(event: MotionEvent) {
+        val x = event.getAxisValue(MotionEvent.AXIS_HAT_X) + event.getAxisValue(MotionEvent.AXIS_X)
+        val y = event.getAxisValue(MotionEvent.AXIS_HAT_Y) + event.getAxisValue(MotionEvent.AXIS_Y)
+        val dx = if (x < -0.5f) -1 else if (x > 0.5f) 1 else 0
+        val dy = if (y < -0.5f) -1 else if (y > 0.5f) 1 else 0
+        val direction = (dy + 1) * 3 + (dx + 1)
+        if (direction == saveStatesHatDirection) return
+        saveStatesHatDirection = direction
+        saveStatesGridRepeat.release()
+        if (direction != 4) {
+            if (saveStatesGridRepeat.press(direction, SystemClock.uptimeMillis())) {
+                stepSaveStatesDirection(dx, dy)
+            }
+            wakeFastTick()
+        }
+    }
+
+    private data class SaveStatesRefreshSnapshot(
+        val titleId: String?,
+        val canSaveStatus: SaveStateOpStatus,
+        val hasUndo: Boolean,
+        val slots: List<xendroid.compose.savestate.SaveStateSlot>,
+    )
+
+    private data class SaveStateOpRefreshResult(
+        val status: SaveStateOpStatus,
+        val canSaveStatus: SaveStateOpStatus,
+        val hasUndo: Boolean,
+        val slots: List<xendroid.compose.savestate.SaveStateSlot>,
+    )
 }
 
 @Composable

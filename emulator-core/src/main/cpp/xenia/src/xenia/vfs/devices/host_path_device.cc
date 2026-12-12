@@ -9,6 +9,10 @@
 
 #include "xenia/vfs/devices/host_path_device.h"
 
+#include <algorithm>
+#include <limits>
+#include <system_error>
+
 #include "xenia/base/filesystem.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/math.h"
@@ -20,9 +24,10 @@ namespace vfs {
 
 HostPathDevice::HostPathDevice(const std::string_view mount_path,
                                const std::filesystem::path& host_path,
-                               bool read_only, bool collapse_content_packages)
+                               bool read_only, bool collapse_content_packages,
+                               const std::string_view name)
     : Device(mount_path),
-      name_("STFS"),
+      name_(name),
       host_path_(host_path),
       read_only_(read_only),
       collapse_content_packages_(collapse_content_packages) {}
@@ -30,14 +35,36 @@ HostPathDevice::HostPathDevice(const std::string_view mount_path,
 HostPathDevice::~HostPathDevice() = default;
 
 bool HostPathDevice::Initialize() {
-  if (!std::filesystem::exists(host_path_)) {
+  std::error_code ec;
+  const bool path_exists = std::filesystem::exists(host_path_, ec);
+  if (ec) {
+    XELOGE("Host path '{}' check failed: {}", xe::path_to_utf8(host_path_),
+           ec.message());
+    return false;
+  }
+  if (!path_exists) {
     if (!read_only_) {
       // Create the path.
-      std::filesystem::create_directories(host_path_);
+      std::filesystem::create_directories(host_path_, ec);
+      if (ec) {
+        XELOGE("Failed to create host path '{}': {}",
+               xe::path_to_utf8(host_path_), ec.message());
+        return false;
+      }
+      if (!std::filesystem::exists(host_path_, ec) || ec) {
+        XELOGE("Host path '{}' does not exist after creation{}",
+               xe::path_to_utf8(host_path_),
+               ec ? fmt::format(": {}", ec.message()) : "");
+        return false;
+      }
     } else {
       XELOGE("Host path does not exist");
       return false;
     }
+  } else if (!std::filesystem::is_directory(host_path_, ec) || ec) {
+    XELOGE("Host path '{}' is not a directory{}", xe::path_to_utf8(host_path_),
+           ec ? fmt::format(": {}", ec.message()) : "");
+    return false;
   }
 
   auto root_entry = new HostPathEntry(this, nullptr, "", host_path_);
@@ -126,7 +153,43 @@ uint64_t StfsSingleFileContainerSize(uint64_t payload_size) {
   return kHeaderSize + block * kBlockSize;
 }
 
+// A failed space() reports all ones, which would read as unlimited space.
+std::filesystem::space_info QueryHostSpace(const std::filesystem::path& path) {
+  std::error_code ec;
+  std::filesystem::path probe = path;
+  while (!probe.empty() && !std::filesystem::exists(probe, ec)) {
+    const auto parent = probe.parent_path();
+    if (parent == probe) {
+      break;
+    }
+    probe = parent;
+  }
+  auto space = std::filesystem::space(probe.empty() ? path : probe, ec);
+  if (ec) {
+    XELOGW("HostPathDevice: unable to query the space of {}: {}",
+           xe::path_to_utf8(path), ec.message());
+    constexpr uintmax_t kFallbackBytes = 128ull * 1024 * 0x200;
+    return {kFallbackBytes, kFallbackBytes, kFallbackBytes};
+  }
+  return space;
+}
+
+uint32_t BytesToUnits(uintmax_t bytes, const Device& device) {
+  uintmax_t unit_size = uintmax_t(device.sectors_per_allocation_unit()) *
+                        device.bytes_per_sector();
+  return uint32_t(std::min<uintmax_t>(bytes / unit_size,
+                                      std::numeric_limits<uint32_t>::max()));
+}
+
 }  // namespace
+
+uint32_t HostPathDevice::total_allocation_units() const {
+  return BytesToUnits(QueryHostSpace(host_path_).capacity, *this);
+}
+
+uint32_t HostPathDevice::available_allocation_units() const {
+  return BytesToUnits(QueryHostSpace(host_path_).available, *this);
+}
 
 void HostPathDevice::PopulateEntry(HostPathEntry* parent_entry) {
   std::vector<std::filesystem::path> ancestors;

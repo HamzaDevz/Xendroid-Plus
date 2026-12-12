@@ -1,5 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="menu_t_zerofg">ZeroFG</string>
+    <string name="menu_zerofg_reallyzero">On</string>
+    <string name="menu_zerofg_zero">On</string>
+    <string name="menu_zerofg_active">ZeroFG output active · requested %1$s</string>
+    <string name="menu_zerofg_requested">ZeroFG %1$s · requested</string>
+    <string name="hud_zerofg_requested">requested %1$s</string>
+    <string name="hud_zerofg_output_active">output active</string>
+    <string name="hud_zerofg_waiting">waiting for output</string>
+    <string name="hud_zerofg_output_rate">%1$s output/s</string>
     <string name="app_name">Xendroid+</string>
 
     <!-- U02: in-game menu (pt-BR in values-pt-rBR). Keep the same names and placeholders. -->
@@ -208,7 +217,7 @@
     <string name="lib_compress">Compress to .zar</string>
     <string name="lib_shortcut">Create shortcut</string>
     <string name="lib_compress_title">Compress to .zar?</string>
-    <string name="lib_compress_text">This packs the disc into a smaller .zar. The original .iso is left alone until the .zar is created and verified, and you are asked before it is deleted. The game stays in your library.</string>
+    <string name="lib_compress_text">This packs the disc, folder or package into a smaller .zar. The original files stay untouched until the .zar is created and verified, and you are asked before an .iso is deleted. The game stays in your library.</string>
     <string name="lib_compress_action">Compress</string>
     <string name="lib_compress_progress">%1$d%%  ·  this may take a while.</string>
     <string name="lib_may_take_while">This may take a while.</string>
@@ -360,7 +369,7 @@
     <string name="set_cat_content">Content</string>
     <string name="set_cat_general">General</string>
     <string name="set_fps_unlimited">Unlimited</string>
-    <string name="set_driver_unavailable">Unavailable: custom drivers load only on Adreno GPUs (Qualcomm KGSL), and this phone has none. Games run on the system driver.</string>
+    <string name="set_driver_unavailable">Unavailable: custom drivers load only on Adreno, Mali or Xclipse GPUs, and this phone has none. Games run on the system driver.</string>
     <string name="set_contract_action">Action · does not change emulation configuration</string>
     <string name="set_contract_global">Saved globally · applies next game launch</string>
     <string name="set_contract_game">Saved for this game · applies next game launch</string>
@@ -632,7 +641,7 @@
     <string name="pt_not_removed">Not removed: %1$s</string>
     <string name="pt_yours">yours: %1$s</string>
     <string name="pt_load_failed">Failed to load patches</string>
-    <string name="ct_intro">Press every button and move every stick. What you press here reaches no game. Hold B for a second, or use Back, to leave.</string>
+    <string name="ct_intro">Press every button and move every stick. What you press here reaches no game. Hold B for a second, or use Back, to leave. In a game, controllers take players in the order they first press a button.</string>
     <string name="ct_none">No controller connected. Pair one over Bluetooth or plug it in.</string>
     <string name="ct_connections">Connections</string>
     <string name="ct_src_gamepad">gamepad</string>
@@ -648,6 +657,7 @@
     <string name="ct_rumble_default">default (in-game menu)</string>
     <string name="ct_vibrate">Vibrate 0.3 s</string>
     <string name="ct_no_motor">No vibration motor reported by Android</string>
+    <string name="ct_system_motor_fallback">No motor on this controller; using the device\'s vibration motor for Player 1.</string>
     <string name="rumble_off">Off</string>
     <string name="rumble_low">Low</string>
     <string name="rumble_medium">Medium</string>
@@ -753,6 +763,8 @@
     <string name="host_already_running">A game is already running. Exit it (Back → Exit game) before starting another.</string>
     <string name="host_launch_failed">The game could not start</string>
     <string name="host_core_failed">The emulator core did not start: %1$s</string>
+    <string name="host_core_failed_graphics_system">The phone\'s GPU driver did not start Vulkan, so the game has nothing to draw with.</string>
+    <string name="host_core_failed_graphics">The GPU driver did not start Vulkan, so the game has nothing to draw with. A custom driver may not support this phone\'s GPU.</string>
     <string name="host_wait_config_save">Wait for the configuration save to finish</string>
     <string name="host_phone_wait">Phone controllers can be turned on once the game is running</string>
     <string name="host_cache_not_removed">Could not remove the shader cache</string>
@@ -912,6 +924,7 @@
     <string name="tv_on">TV · %1$s · %2$s Hz</string>
     <string name="ct_plays_as">In a game started now: P%1$d</string>
     <string name="ct_no_slot">In a game started now: no free player (P1–P4 taken)</string>
+    <string name="ct_plays_on_press">Next free player on first press</string>
     <string name="ge_camera_speed">Touch camera speed: %1$d%%</string>
     <string name="ge_camera_area">Touch camera area: right %1$d%% of the screen</string>
     <string name="lib_last_profile">Last played as %1$s</string>
@@ -1300,4 +1313,16 @@
     <string name="drv_from">From %1$s</string>
     <string name="menu_color_vivid">Vivid (fake HDR)</string>
     <string name="ge_group">Group</string>
+    <string name="pt_aspect_btn">20:9 / 21:9</string>
+    <string name="pt_aspect_title">Ultrawide aspect helper</string>
+    <string name="pt_aspect_desc">Generates a user .patch.toml for modern 19.5:9, 20:9 or 21:9 phone displays from an existing widescreen patch or a known float32 aspect address.</string>
+    <string name="pt_aspect_screen">This screen</string>
+    <string name="pt_aspect_addr_label">Optional float32 address (when no 16:9 patch exists)</string>
+    <string name="pt_aspect_create">Create patch</string>
+    <string name="pt_aspect_no_template">No 16:9 widescreen patch found for this game; enter a float32 guest address (e.g. 0x82012340).</string>
+    <string name="pt_search_hint">Search patches, authors or descriptions</string>
+    <string name="pt_search_empty">No patches match this filter.</string>
+    <string name="pt_filter_enabled">Enabled</string>
+    <string name="pt_filter_widescreen">Widescreen</string>
+    <string name="pc_bt_allow">Allow Bluetooth devices</string>
 </resources>

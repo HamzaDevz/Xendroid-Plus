@@ -24,6 +24,7 @@
 #include "xenia/base/assert.h"
 #include "xenia/base/cvar.h"
 #include "xenia/gpu/draw_extent_estimator.h"
+#include "xenia/gpu/draw_replaces_area_logic.h"
 #include "xenia/gpu/draw_util.h"
 #include "xenia/gpu/register_file.h"
 #include "xenia/gpu/registers.h"
@@ -146,6 +147,11 @@ class RenderTargetCache {
                                     float& clamp_alpha_high,
                                     uint32_t& keep_mask_low,
                                     uint32_t& keep_mask_high);
+  // Whether an aliased color write touches enabled depth or stencil bits.
+  static bool ColorOverlapsDepthStencil(
+      xenos::ColorRenderTargetFormat color_format, uint32_t color_keep_mask_low,
+      uint32_t color_keep_mask_high,
+      reg::RB_DEPTHCONTROL normalized_depth_control);
 
   virtual ~RenderTargetCache();
 
@@ -226,6 +232,10 @@ class RenderTargetCache {
   bool draw_samples_as_pixels_keep_vertical() const {
     return draw_samples_as_pixels_keep_vertical_;
   }
+  // vulkan_msaa_4x_as_2x2: resolve clears of 4x surfaces also target the 1x
+  // double-size key, so they don't take the range back to a 4x image.
+  void SetMsaa4xClearsAs2x2(bool enabled) { msaa_4x_clears_as_2x2_ = enabled; }
+  bool msaa_4x_clears_as_2x2() const { return msaa_4x_clears_as_2x2_; }
   // The sample count and the pitch (in tiles at 32bpp) of the render target
   // owning an EDRAM tile now - false if none does.
   bool GetEdramTileOwner(uint32_t tile, xenos::MsaaSamples& msaa_samples_out,
@@ -317,12 +327,22 @@ class RenderTargetCache {
                kDrawTargetSmallPitchTiles;
   }
   std::string GetLastUpdateDrawTargetName() const;
+  // Estimated maximum guest Y row covered by the last RenderTargetCache::Update
+  // call (clamped by scissor, viewport, or CPU-interpreted unclipped vertices).
+  uint32_t last_update_height_used() const { return last_update_height_used_; }
+  // Writes the EDRAM contents into the trace, so a replay starts from the same
+  // state the capture did. Split because the readback goes through the
+  // implementation's submission - Submit records it, Complete maps the result
+  // afterwards. Submit returns whether there is anything for Complete to read.
+  bool InitializeTraceSubmitDownloads();
+  void InitializeTraceCompleteDownloads();
 
  protected:
   RenderTargetCache(const RegisterFile& register_file, const Memory& memory,
                     TraceWriter* trace_writer, uint32_t draw_resolution_scale_x,
                     uint32_t draw_resolution_scale_y)
       : register_file_(register_file),
+        trace_writer_(trace_writer),
         draw_resolution_scale_x_(draw_resolution_scale_x),
         draw_resolution_scale_y_(draw_resolution_scale_y),
         draw_extent_estimator_(register_file, memory, trace_writer) {
@@ -525,6 +545,16 @@ class RenderTargetCache {
     }
     Rectangle draw_cutout = {};
     bool has_draw_cutout = false;
+    // Bitmask of draw_replace::kDepthReplace{Depth,Stencil}Bit overwritten
+    // across the full transfer by the draw that triggered it (BUG-22). Always 0
+    // for backends where SupportsPartialDepthStencilTransferSkip() is false.
+    uint8_t overwritten_aspects = 0;
+    bool IsDepthSkipped() const {
+      return (overwritten_aspects & draw_replace::kDepthReplaceDepthBit) != 0;
+    }
+    bool IsStencilSkipped() const {
+      return (overwritten_aspects & draw_replace::kDepthReplaceStencilBit) != 0;
+    }
 
    private:
     static uint32_t AddRectangle(const Rectangle& rectangle,
@@ -658,6 +688,21 @@ class RenderTargetCache {
 
   virtual RenderTarget* CreateRenderTarget(RenderTargetKey key) = 0;
 
+  // Ensures a host render target has at least `needed_guest_height` guest pixel
+  // rows allocated on the host (for backends supporting row-on-demand growth).
+  // Default no-op preserves D3D12/Metal behavior unchanged.
+  virtual bool EnsureRenderTargetHeight(RenderTarget* render_target,
+                                        uint32_t needed_guest_height) {
+    return true;
+  }
+
+  // Optional initial guest height hint set around GetOrCreateRenderTarget()
+  // calls so row-on-demand backends can allocate directly at the required
+  // height without an immediate first-use reallocation.
+  uint32_t create_render_target_height_hint() const {
+    return create_render_target_height_hint_;
+  }
+
   // Whether depth buffer is encoded differently on the host, thus after
   // aliasing naively, precision may be lost - host depth must only be
   // overwritten if the new guest value is different than the current host depth
@@ -737,6 +782,15 @@ class RenderTargetCache {
     return last_update_transfers_;
   }
 
+  // Returns true iff any EDRAM tile in [base_tiles, base_tiles + length_tiles)
+  // (modulo kEdramTileCount) is currently owned by a depth render target whose
+  // format differs from kD24S8 (i.e. kD24FS8). Used before latching kD24S8's
+  // host Vulkan format so titles aliasing kD24FS8 -> kD24S8 fall back cleanly
+  // to D32_SFLOAT_S8_UINT without false positives on pure-kD24S8 titles
+  // (BUG-13 / P1-7).
+  bool HasDepthFormatCrossAliasingOwnershipOverlap(uint32_t base_tiles,
+                                                   uint32_t length_tiles) const;
+
   // Sets up the needed render targets and transfers to perform a clear in a
   // resolve operation via a host render target clear. resolve_info is expected
   // to be obtained via draw_util::GetResolveInfo. Returns whether any clears
@@ -761,6 +815,21 @@ class RenderTargetCache {
   RenderTarget* PrepareFullEdram1280xRenderTargetForSnapshotRestoration(
       xenos::ColorRenderTargetFormat color_format);
 
+  // EDRAM snapshot readback, backing InitializeTrace*Downloads. The defaults
+  // leave a backend without snapshot support.
+
+  // Transfers every host render target into the implementation's EDRAM buffer,
+  // only called on the host render target path.
+  virtual void DumpAllRenderTargetsToEdram() {}
+  // Allocates the host-visible destination if needed and records a copy of the
+  // whole EDRAM buffer into it. Returns whether the copy was recorded.
+  virtual bool BeginEdramSnapshotReadback() { return false; }
+  // kEdramSizeBytes of readback data, or nullptr if it can't be mapped. Only
+  // valid once the submission holding the copy has completed.
+  virtual const void* MapEdramSnapshotReadback() { return nullptr; }
+  // Unmaps and releases what BeginEdramSnapshotReadback allocated.
+  virtual void EndEdramSnapshotReadback() {}
+
   // For pixel shader interlock.
 
   virtual void RequestPixelShaderInterlockBarrier() {}
@@ -777,21 +846,42 @@ class RenderTargetCache {
   bool IsTransferValueConverted7e3And8888(RenderTargetKey source,
                                           RenderTargetKey dest) const;
 
+  // Whether this backend can execute partial depth/stencil ownership transfers
+  // (e.g. skipping depth while preserving stencil, or skipping stencil-bit
+  // passes when stencil is overwritten). Backends leaving this false never
+  // receive non-zero Transfer::overwritten_aspects.
+  virtual bool SupportsPartialDepthStencilTransferSkip() const { return false; }
+
+  // merge_tiling_bands: returns the bitmask of depth/stencil aspects
+  // (draw_replace::kDepthReplaceDepthBit / kDepthReplaceStencilBit) that the
+  // draw just updated unconditionally replaces everywhere in
+  // [0, width) x [0, height) before the scissor.
+  uint8_t DrawReplacesDepthAspects(reg::RB_DEPTHCONTROL normalized_depth_control,
+                                   const Shader& vertex_shader, uint32_t width,
+                                   uint32_t height);
+
   // merge_tiling_bands: whether the draw just updated replaces the depth and
-  // stencil (depth) or the color of render target 0 everywhere in
-  // [0, width) x [0, height) before the scissor - a clear by a quad.
+  // stencil (depth) or the color of render target |color_rt_index| everywhere
+  // in [0, width) x [0, height) before the scissor - a clear by a quad.
   bool DrawReplacesArea(bool depth,
                         reg::RB_DEPTHCONTROL normalized_depth_control,
                         uint32_t normalized_color_mask,
                         const Shader& vertex_shader, uint32_t width,
-                        uint32_t height);
+                        uint32_t height, uint32_t color_rt_index = 0);
+
+  void RecordOverwrittenTransferSkipped(uint32_t tile_count) {
+    ++overwritten_transfers_skipped_;
+    overwritten_tiles_skipped_ += tile_count;
+  }
 
  private:
   const RegisterFile& register_file_;
+  TraceWriter* trace_writer_;
   uint32_t draw_resolution_scale_x_;
   uint32_t draw_resolution_scale_y_;
   bool draw_samples_as_pixels_ = false;
   bool draw_samples_as_pixels_keep_vertical_ = false;
+  bool msaa_4x_clears_as_2x2_ = false;
   bool draw_pixel_shader_kills_ = false;
   bool draw_has_pixel_shader_ = true;
   uint64_t overwritten_transfers_cut_ = 0;
@@ -818,6 +908,9 @@ class RenderTargetCache {
     // render targets.
     // Render target this range is last used by.
     RenderTargetKey render_target;
+    // Host target containing the current depth bits (8:31).
+    // Stencil-only color writes leave it current.
+    RenderTargetKey depth_bits_target;
     // Last host-side depth render targets that used this range even if it has
     // been used by a different render target since then, only used if the
     // respective format has a different encoding on the host. They are tracked
@@ -840,6 +933,7 @@ class RenderTargetCache {
                    RenderTargetKey host_depth_render_target_float24)
         : end_tiles(end_tiles),
           render_target(render_target),
+          depth_bits_target(render_target),
           host_depth_render_target_unorm24(host_depth_render_target_unorm24),
           host_depth_render_target_float24(host_depth_render_target_float24) {}
     const RenderTargetKey& GetHostDepthRenderTarget(
@@ -875,6 +969,7 @@ class RenderTargetCache {
     }
     bool AreOwnersSame(const OwnershipRange& other_range) const {
       return render_target == other_range.render_target &&
+             depth_bits_target == other_range.depth_bits_target &&
              host_depth_render_target_unorm24 ==
                  other_range.host_depth_render_target_unorm24 &&
              host_depth_render_target_float24 ==
@@ -902,12 +997,17 @@ class RenderTargetCache {
   bool WouldOwnershipChangeRequireTransfers(RenderTargetKey dest,
                                             uint32_t start_tiles_base_relative,
                                             uint32_t length_tiles) const;
+  bool IsHostDepthCurrent(RenderTargetKey depth_target,
+                          uint32_t start_tiles_base_relative,
+                          uint32_t length_tiles) const;
   // Updates ownership_ranges_, adds the transfers needed for the ownership
-  // change to transfers_append_out if it's not null.
+  // change to transfers_append_out if it's not null. If keep_depth_bits is true
+  // the existing depth bits target is preserved.
   void ChangeOwnership(
       RenderTargetKey dest, uint32_t start_tiles_base_relative,
       uint32_t length_tiles, std::vector<Transfer>* transfers_append_out,
-      const Transfer::Rectangle* resolve_clear_cutout = nullptr);
+      const Transfer::Rectangle* resolve_clear_cutout = nullptr,
+      bool keep_depth_bits = false);
 
   // If failed to create, may contain nullptr to prevent attempting to create a
   // render target twice.
@@ -935,6 +1035,7 @@ class RenderTargetCache {
     RenderTargetKey dest;
     uint32_t length_tiles = 0;
     uint64_t version = ~uint64_t(0);
+    bool kept_depth_bits = false;
   };
   OwnershipClaimMemo
       ownership_claim_memos_[1 + xenos::kMaxColorRenderTargets];
@@ -1006,6 +1107,8 @@ class RenderTargetCache {
     Transfer::Rectangle rectangle;
   };
   std::unordered_map<uint32_t, ResolveClearState> resolve_cleared_render_targets_;
+  uint32_t create_render_target_height_hint_ = 0;
+  uint32_t last_update_height_used_ = 0;
 };
 
 }  // namespace gpu

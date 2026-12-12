@@ -14,8 +14,11 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <memory>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 #include "xenia/base/assert.h"
 #include "xenia/base/hash.h"
@@ -24,6 +27,7 @@
 #include "xenia/gpu/register_file.h"
 #include "xenia/gpu/shared_memory.h"
 #include "xenia/gpu/texture_util.h"
+#include "xenia/gpu/trace_writer.h"
 #include "xenia/gpu/xenos.h"
 
 namespace xe {
@@ -92,6 +96,9 @@ class TextureCache {
   }
 
   virtual void ClearCache();
+  // Clears resolved-range / scaled-resolve history and marks every resident
+  // texture outdated after wholesale guest-RAM replacement (e.g. XSAV Restore).
+  void InvalidateAllTextureHashesAndData();
 
   virtual void CompletedSubmissionUpdated(uint64_t completed_submission_index);
   virtual void BeginSubmission(uint64_t new_submission_index);
@@ -170,6 +177,9 @@ class TextureCache {
   }
 
   virtual void RequestTextures(uint32_t used_texture_mask);
+  // Writes the guest memory of every used texture into the trace, if one is
+  // being recorded.
+  void RecordUsedTexturesInTrace(uint32_t used_texture_mask);
   // Returns whether RequestTextures(used_texture_mask) may need to process
   // bindings or reload texture data from guest memory. Used as a cheap
   // pre-check to skip the full RequestTextures call when nothing changed.
@@ -293,6 +303,12 @@ class TextureCache {
           tiled, format, packed_mips, base_page != 0, mip_max_level);
     }
 
+    bool IsResolveLinkShape() const {
+      return tiled && !packed_mips && !scaled_resolve &&
+             dimension == xenos::DataDimension::k2DOrStacked &&
+             depth_or_array_size_minus_1 == 0;
+    }
+
     static const char* GetLogDimensionName(xenos::DataDimension dimension);
     const char* GetLogDimensionName() const {
       return GetLogDimensionName(dimension);
@@ -343,11 +359,19 @@ class TextureCache {
     // not).
     bool base_outdated_lockless() const { return base_outdated_; }
     bool mips_outdated_lockless() const { return mips_outdated_; }
-    bool MakeUpToDateAndWatch(const global_unique_lock_type& global_lock);
+    bool ever_loaded() const { return ever_loaded_; }
+    bool MakeUpToDateAndWatch(const global_unique_lock_type& global_lock,
+                              bool update_base = true,
+                              bool update_mips = true);
+    bool CompleteResolveLinkLevel(const global_unique_lock_type& global_lock,
+                                  uint32_t level, uint32_t layer = 0);
 
     // 0 - the base, 1 - the mips, 2 + index - a subresource.
     void WatchCallback(const global_unique_lock_type& global_lock,
-                       uint64_t argument);
+                       uint64_t argument, bool invalidated_by_gpu = false);
+
+    void MarkOutdated(const global_unique_lock_type& global_lock,
+                      bool mark_base, bool mark_mips);
 
     // texture_partial_reload: a texture with several layers or levels and no
     // packed mip tail watches the memory of each layer of each level on its
@@ -420,6 +444,7 @@ class TextureCache {
     bool base_outdated_ = false;
     // Whether the recent mip data needs reloading from the memory.
     bool mips_outdated_ = false;
+    bool ever_loaded_ = false;
     // Watch handles for the memory ranges.
     SharedMemory::WatchHandle base_watch_handle_ = nullptr;
     SharedMemory::WatchHandle mips_watch_handle_ = nullptr;
@@ -578,6 +603,14 @@ class TextureCache {
     kLoadShaderIndexCTX1,
     kLoadShaderIndexDepthUnorm,
     kLoadShaderIndexDepthFloat,
+    kLoadShaderIndexR16XenosHalfToFloat32,
+    kLoadShaderIndexRG16XenosHalfToFloat32,
+    kLoadShaderIndexRGBA16XenosHalfToFloat32,
+    kLoadShaderIndexDXT1ToASTC4x4,
+    kLoadShaderIndexDXT3ToASTC4x4,
+    kLoadShaderIndexDXT5ToASTC4x4,
+    kLoadShaderIndexDXNToEACRG11,
+    kLoadShaderIndexCTX1ToEACRG11,
 
     kLoadShaderCount,
     kLoadShaderIndexUnknown = kLoadShaderCount,
@@ -625,7 +658,7 @@ class TextureCache {
   };
 
   explicit TextureCache(const RegisterFile& register_file,
-                        SharedMemory& shared_memory,
+                        SharedMemory& shared_memory, TraceWriter* trace_writer,
                         uint32_t draw_resolution_scale_x,
                         uint32_t draw_resolution_scale_y);
 
@@ -709,6 +742,25 @@ class TextureCache {
   void SetPartialReloadsSupported(bool supported) {
     partial_reloads_supported_ = supported;
   }
+  void SetDecompressedBCnFallbackActive(bool active) {
+    decompressed_bcn_fallback_active_ = active;
+  }
+
+  struct LinkCandidate {
+    Texture* texture = nullptr;
+    uint32_t level = 0;
+    uint32_t x = 0;
+    uint32_t y = 0;
+  };
+  void GetResolveLinkCandidates(uint32_t dest_base, uint32_t pitch_tiles,
+                                uint32_t dest_x0, uint32_t dest_y0,
+                                uint32_t width, uint32_t height,
+                                xenos::ColorFormat dest_format,
+                                xenos::Endian dest_endian,
+                                std::vector<LinkCandidate>& out);
+  void CompleteResolveLink(Texture& texture, uint32_t level,
+                           uint32_t layer = 0);
+  void ApplyMipChainSharing(TextureKey& key) const;
   // Writes the texture data (for base, mips or both - but not neither) from the
   // shared memory or the scaled resolve memory. The shared memory management is
   // done outside this function, the implementation just needs to load the data
@@ -774,6 +826,7 @@ class TextureCache {
 
   const RegisterFile& register_file_;
   SharedMemory& shared_memory_;
+  TraceWriter* trace_writer_;
   uint32_t draw_resolution_scale_x_;
   uint32_t draw_resolution_scale_y_;
   divisors::MagicDiv draw_resolution_scale_x_divisor_;
@@ -823,6 +876,12 @@ class TextureCache {
 
   // SetPartialReloadsSupported.
   bool partial_reloads_supported_ = false;
+  bool decompressed_bcn_fallback_active_ = false;
+
+  void RegisterLinkCandidate(Texture* texture);
+  void UnregisterLinkCandidate(Texture* texture);
+  std::unordered_multimap<uint32_t, Texture*> link_candidates_;
+  std::unordered_map<uint64_t, uint32_t> chain_max_levels_;
 
   std::array<TextureBinding, xenos::kTextureFetchConstantCount>
       texture_bindings_;

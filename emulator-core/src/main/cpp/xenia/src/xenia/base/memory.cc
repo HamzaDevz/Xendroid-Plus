@@ -8,26 +8,69 @@
  */
 
 #include "xenia/base/memory.h"
+
+#include <mutex>
+
 #include "xenia/base/cvar.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/platform.h"
 
+#if defined(__ANDROID__)
+#include <sys/system_properties.h>
+#endif
+
 #if XE_ARCH_ARM64
-#include <arm_neon.h>
+#include "xenia/base/arm64_simd.h"
 #endif
 
 DEFINE_bool(
     writable_executable_memory, true,
-    "Allow mapping memory with both write and execute access, for simulating "
-    "behavior on platforms where that's not supported",
+    "Allow RWX fallback when W^X dual-mapping is disabled or unavailable. "
+    "When false, strictly forbids RWX mappings and forces W^X dual-mapping "
+    "without running any RWX boot probe.",
+    "Memory");
+
+DEFINE_bool(
+    a64_wx_dual_mapping, true,
+    "Use W^X dual-mapping (r-xs + rw-s via memfd_create/ASharedMemory) for JIT "
+    "code cache and guest trampolines after live SELinux probe. Overridable on "
+    "Android via debug.xendroid.jit_wx=0|1.",
     "Memory");
 
 namespace xe {
 namespace memory {
 
+namespace {
+bool IsWxDualMappingRequested() {
+  static std::once_flag prop_once;
+  std::call_once(prop_once, []() {
+#if defined(__ANDROID__)
+    char prop_value[PROP_VALUE_MAX] = {};
+    if (__system_property_get("debug.xendroid.jit_wx", prop_value) > 0) {
+      bool parsed = false;
+      if (ParseStrictBoolProp(prop_value, &parsed)) {
+        cvars::a64_wx_dual_mapping = parsed;
+        XELOGI("debug.xendroid.jit_wx: a64_wx_dual_mapping = {}",
+               parsed ? "true" : "false");
+      }
+    }
+#endif
+  });
+  return cvars::a64_wx_dual_mapping;
+}
+}  // namespace
+
+#if XE_PLATFORM_WIN32
+DualMappingWxBackend ProbeDualMappingWxSupport() {
+  return DualMappingWxBackend::kUnsupported;
+}
+#endif
+
 bool IsWritableExecutableMemoryPreferred() {
-  return IsWritableExecutableMemorySupported() &&
-         cvars::writable_executable_memory;
+  return ResolveWritableExecutableMemoryPreferred(
+      IsWxDualMappingRequested(), cvars::writable_executable_memory,
+      []() { return ProbeDualMappingWxSupport(); },
+      []() { return IsWritableExecutableMemorySupported(); });
 }
 
 using xe::swcache::CacheLine;
@@ -471,10 +514,10 @@ void copy_and_swap_16_in_32_unaligned(void* dest_ptr, const void* src_ptr,
 
 #elif XE_ARCH_ARM64
 
-// Although NEON offers vector rev instructions (like vrev32q_u8), they are
-// slower in benchmarks. Also, using uint8x16xN_t wasn't any faster in the
-// benchmarks, hence we use just use one SIMD register to minimize residual
-// processing.
+// NEON, 64 bytes per iteration via xe::arm64::CopyAndSwap (ported from
+// dfdx047/Xenolith 1249a40d0). Loads and stores have no alignment requirement,
+// so the _aligned variants forward here while keeping the AMD64/generic
+// branches above/below intact (Guard D4).
 
 void copy_and_swap_16_aligned(void* dst_ptr, const void* src_ptr,
                               size_t count) {
@@ -483,32 +526,7 @@ void copy_and_swap_16_aligned(void* dst_ptr, const void* src_ptr,
 
 void copy_and_swap_16_unaligned(void* dst_ptr, const void* src_ptr,
                                 size_t count) {
-  auto dst = reinterpret_cast<uint8_t*>(dst_ptr);
-  auto src = reinterpret_cast<const uint8_t*>(src_ptr);
-
-  const uint8x16_t tbl_idx =
-      vcombine_u8(vcreate_u8(UINT64_C(0x0607040502030001)),
-                  vcreate_u8(UINT64_C(0x0E0F0C0D0A0B0809)));
-
-  while (count >= 8) {
-    uint8x16_t data = vld1q_u8(src);
-    data = vqtbl1q_u8(data, tbl_idx);
-    vst1q_u8(dst, data);
-
-    count -= 8;
-    // These pointer increments will be combined with the load/stores (ldr/str)
-    // into single instructions (at least by clang)
-    dst += 16;
-    src += 16;
-  }
-
-  while (count > 0) {
-    store_and_swap<uint16_t>(dst, load<uint16_t>(src));
-
-    count--;
-    dst += 2;
-    src += 2;
-  }
+  arm64::CopyAndSwap<2>(dst_ptr, src_ptr, count);
 }
 
 void copy_and_swap_32_aligned(void* dst, const void* src, size_t count) {
@@ -517,30 +535,7 @@ void copy_and_swap_32_aligned(void* dst, const void* src, size_t count) {
 
 void copy_and_swap_32_unaligned(void* dst_ptr, const void* src_ptr,
                                 size_t count) {
-  auto dst = reinterpret_cast<uint8_t*>(dst_ptr);
-  auto src = reinterpret_cast<const uint8_t*>(src_ptr);
-
-  const uint8x16_t tbl_idx =
-      vcombine_u8(vcreate_u8(UINT64_C(0x405060700010203)),
-                  vcreate_u8(UINT64_C(0x0C0D0E0F08090A0B)));
-
-  while (count >= 4) {
-    uint8x16_t data = vld1q_u8(src);
-    data = vqtbl1q_u8(data, tbl_idx);
-    vst1q_u8(dst, data);
-
-    count -= 4;
-    dst += 16;
-    src += 16;
-  }
-
-  while (count > 0) {
-    store_and_swap<uint32_t>(dst, load<uint32_t>(src));
-
-    count--;
-    dst += 4;
-    src += 4;
-  }
+  arm64::CopyAndSwap<4>(dst_ptr, src_ptr, count);
 }
 
 void copy_and_swap_64_aligned(void* dst, const void* src, size_t count) {
@@ -549,30 +544,7 @@ void copy_and_swap_64_aligned(void* dst, const void* src, size_t count) {
 
 void copy_and_swap_64_unaligned(void* dst_ptr, const void* src_ptr,
                                 size_t count) {
-  auto dst = reinterpret_cast<uint8_t*>(dst_ptr);
-  auto src = reinterpret_cast<const uint8_t*>(src_ptr);
-
-  const uint8x16_t tbl_idx =
-      vcombine_u8(vcreate_u8(UINT64_C(0x0001020304050607)),
-                  vcreate_u8(UINT64_C(0x08090A0B0C0D0E0F)));
-
-  while (count >= 2) {
-    uint8x16_t data = vld1q_u8(src);
-    data = vqtbl1q_u8(data, tbl_idx);
-    vst1q_u8(dst, data);
-
-    count -= 2;
-    dst += 16;
-    src += 16;
-  }
-
-  while (count > 0) {
-    store_and_swap<uint64_t>(dst, load<uint64_t>(src));
-
-    count--;
-    dst += 8;
-    src += 8;
-  }
+  arm64::CopyAndSwap<8>(dst_ptr, src_ptr, count);
 }
 
 void copy_and_swap_16_in_32_aligned(void* dst, const void* src, size_t count) {

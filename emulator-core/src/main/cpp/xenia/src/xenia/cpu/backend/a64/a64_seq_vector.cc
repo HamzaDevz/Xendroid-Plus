@@ -749,6 +749,110 @@ struct VECTOR_SHR_V128
 EMITTER_OPCODE_TABLE(OPCODE_VECTOR_SHR, VECTOR_SHR_V128);
 
 // ============================================================================
+// OPCODE_VECTOR_SHL_BITS, OPCODE_VECTOR_SHR_BITS (vsl, vsr; edge bed6b18e7)
+// ============================================================================
+// The whole vector shifted by count bits, for counts that agree: each word's
+// own shift ORed with the bits of the word next to it, as the guest bytes of a
+// word run from most to least significant.
+static void EmitShiftBitsUniform(A64Emitter& e, int d, int s, bool left,
+                                 uint8_t count) {
+  if (!count) {
+    if (d != s) {
+      e.mov(VReg(d).b16, VReg(s).b16);
+    }
+    return;
+  }
+  if (s < 4) {
+    // A constant landed in the scratch bank the shifts below clobber.
+    e.mov(VReg(3).b16, VReg(s).b16);
+    s = 3;
+  }
+  // The neighbour's bits first, as d may be s.
+  if (left) {
+    e.ushr(VReg(0).s4, VReg(s).s4, 32 - count);
+    e.shl(VReg(d).s4, VReg(s).s4, count);
+    e.movi(VReg(1).s4, 0);
+    e.ext(VReg(0).b16, VReg(0).b16, VReg(1).b16, 4);
+  } else {
+    e.shl(VReg(0).s4, VReg(s).s4, 32 - count);
+    e.ushr(VReg(d).s4, VReg(s).s4, count);
+    e.movi(VReg(1).s4, 0);
+    e.ext(VReg(0).b16, VReg(1).b16, VReg(0).b16, 12);
+  }
+  e.orr(VReg(d).b16, VReg(d).b16, VReg(0).b16);
+}
+
+// Each byte by its own count: the byte shifted by it, ORed with its neighbour
+// shifted the other way by 8 - count. ushl shifts right for a negative count
+// and gives 0 for a count of 8. tbl fetches the neighbours, and an index past
+// the end gives the 0 beyond the first or last byte. All ARMv8.0 NEON.
+template <typename ARGS>
+static void EmitShiftBitsPerByte(A64Emitter& e, const ARGS& i, bool left) {
+  const int s = SrcVReg(e, i.src1, 0);
+  const int c = SrcVReg(e, i.src2, 1);
+  const int d = i.dest.reg().getIdx();
+  vec128_t neighbours;
+  for (int h = 0; h < 16; ++h) {
+    const int g = (h ^ 3) + (left ? 1 : -1);
+    neighbours.u8[h] = g >= 0 && g < 16 ? uint8_t(g ^ 3) : 0xFF;
+  }
+  e.movi(VReg(2).b16, 7);
+  e.and_(VReg(2).b16, VReg(c).b16, VReg(2).b16);
+  LoadV128Const(e, 3, neighbours);
+  e.tbl(VReg(3).b16, VReg(s).b16, 1, VReg(3).b16);
+  if (left) {
+    e.ushl(VReg(1).b16, VReg(s).b16, VReg(2).b16);
+    e.movi(VReg(0).b16, 8);
+    e.sub(VReg(2).b16, VReg(2).b16, VReg(0).b16);
+  } else {
+    e.neg(VReg(1).b16, VReg(2).b16);
+    e.ushl(VReg(1).b16, VReg(s).b16, VReg(1).b16);
+    e.movi(VReg(0).b16, 8);
+    e.sub(VReg(2).b16, VReg(0).b16, VReg(2).b16);
+  }
+  e.ushl(VReg(3).b16, VReg(3).b16, VReg(2).b16);
+  e.orr(VReg(d).b16, VReg(1).b16, VReg(3).b16);
+}
+
+// Counts known to agree take the whole-vector shift; the rest the per-byte
+// one, which is as fast for counts known only at run time.
+template <typename ARGS>
+static void EmitShiftBits(A64Emitter& e, const ARGS& i, bool left) {
+  if (i.src2.is_constant) {
+    const vec128_t counts = i.src2.constant();
+    const uint8_t count = counts.u8[0] & 7;
+    bool uniform = true;
+    for (int k = 1; k < 16; ++k) {
+      uniform &= (counts.u8[k] & 7) == count;
+    }
+    if (uniform) {
+      EmitShiftBitsUniform(e, i.dest.reg().getIdx(), SrcVReg(e, i.src1, 0),
+                           left, count);
+      return;
+    }
+  }
+  EmitShiftBitsPerByte(e, i, left);
+}
+
+struct VECTOR_SHL_BITS_V128
+    : Sequence<VECTOR_SHL_BITS_V128,
+               I<OPCODE_VECTOR_SHL_BITS, V128Op, V128Op, V128Op>> {
+  static void Emit(A64Emitter& e, const EmitArgType& i) {
+    EmitShiftBits(e, i, true);
+  }
+};
+EMITTER_OPCODE_TABLE(OPCODE_VECTOR_SHL_BITS, VECTOR_SHL_BITS_V128);
+
+struct VECTOR_SHR_BITS_V128
+    : Sequence<VECTOR_SHR_BITS_V128,
+               I<OPCODE_VECTOR_SHR_BITS, V128Op, V128Op, V128Op>> {
+  static void Emit(A64Emitter& e, const EmitArgType& i) {
+    EmitShiftBits(e, i, false);
+  }
+};
+EMITTER_OPCODE_TABLE(OPCODE_VECTOR_SHR_BITS, VECTOR_SHR_BITS_V128);
+
+// ============================================================================
 // OPCODE_VECTOR_SHA (arithmetic right shift)
 // ============================================================================
 struct VECTOR_SHA_V128
@@ -1017,9 +1121,21 @@ struct PERMUTE_V128
       static const vec128_t kMrglbCtrl =
           vec128b(8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31);
       zip_form = (ctrl == kMrghbCtrl) ? 1 : (ctrl == kMrglbCtrl) ? 2 : 0;
-      if (!zip_form) {
-        LoadV128Const(e, 2, ctrl);
+      if (zip_form) {
+        // vmrghb/vmrglb: zip the bytes the other way round and swap the words
+        // of each doubleword, as EmitByInt16 does for halfwords. Two
+        // instructions instead of rev32 x3 + zip (dfdx047/Xenolith 48b3d849e).
+        const int a = SrcVReg(e, i.src2, 0);
+        const int b = SrcVReg(e, i.src3, 1);
+        if (zip_form == 1) {
+          e.zip1(VReg(d).b16, VReg(b).b16, VReg(a).b16);
+        } else {
+          e.zip2(VReg(d).b16, VReg(b).b16, VReg(a).b16);
+        }
+        e.rev64(VReg(d).s4, VReg(d).s4);
+        return;
       }
+      LoadV128Const(e, 2, ctrl);
     } else {
       e.movi(VReg(2).b16, 0x1F);
       e.and_(VReg(2).b16, VReg(i.src1.reg().getIdx()).b16, VReg(2).b16);
@@ -1039,15 +1155,6 @@ struct PERMUTE_V128
     };
     load_table(i.src2, 0);
     load_table(i.src3, 1);
-    if (zip_form) {
-      if (zip_form == 1) {
-        e.zip1(VReg(d).b16, VReg(0).b16, VReg(1).b16);
-      } else {
-        e.zip2(VReg(d).b16, VReg(0).b16, VReg(1).b16);
-      }
-      e.rev32(VReg(d).b16, VReg(d).b16);
-      return;
-    }
     // TBL with 2-register table {v0, v1}.
     e.tbl(VReg(d).b16, VReg(0).b16, 2, VReg(2).b16);
   }
@@ -1199,10 +1306,8 @@ struct LOAD_VECTOR_SHL_I8
     // Build base pattern in PPC byte order (byte-swapped within 32-bit words):
     // PPC indices {0,1,2,...,15} stored as vec128b would give:
     //   {3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12}
-    e.mov(e.x0, static_cast<uint64_t>(0x0405060700010203ull));
-    e.mov(e.x1, static_cast<uint64_t>(0x0C0D0E0F08090A0Bull));
-    e.fmov(Xbyak_aarch64::DReg(d), e.x0);
-    e.ins(VReg(d).d2[1], e.x1);
+    LoadV128Const(e, d,
+                  V128FromU64(0x0405060700010203ull, 0x0C0D0E0F08090A0Bull));
     // Add shift amount (splatted).
     if (i.src1.is_constant) {
       if (i.src1.constant() != 0) {
@@ -1227,10 +1332,8 @@ struct LOAD_VECTOR_SHR_I8
     // Build base pattern in PPC byte order (byte-swapped within 32-bit words):
     // PPC indices {16,17,...,31} stored as vec128b would give:
     //   {19,18,17,16, 23,22,21,20, 27,26,25,24, 31,30,29,28}
-    e.mov(e.x0, static_cast<uint64_t>(0x1415161710111213ull));
-    e.mov(e.x1, static_cast<uint64_t>(0x1C1D1E1F18191A1Bull));
-    e.fmov(Xbyak_aarch64::DReg(d), e.x0);
-    e.ins(VReg(d).d2[1], e.x1);
+    LoadV128Const(e, d,
+                  V128FromU64(0x1415161710111213ull, 0x1C1D1E1F18191A1Bull));
     // Subtract shift amount (splatted).
     if (i.src1.is_constant) {
       if (i.src1.constant() != 0) {
@@ -1306,11 +1409,14 @@ struct PACK : Sequence<PACK, I<OPCODE_PACK, V128Op, V128Op, V128Op>> {
     assert_true(i.src2.value->IsConstantZero());
     int s = SrcVReg(e, i.src1, 2);
     int d = i.dest.reg().getIdx();
-    // Clamp to [PackSHORT_Min, PackSHORT_Max].
+    // Clamp to [PackSHORT_Min, PackSHORT_Max]. FMAX and FMIN keep a NaN, which
+    // FMAXNM then replaces with 0x403F8000 so it packs as 0x8000.
     LoadV128Const(e, 0, vec128i(0x403F8001u));
-    e.fmaxnm(VReg(d).s4, VReg(s).s4, VReg(0).s4);
+    e.fmax(VReg(d).s4, VReg(s).s4, VReg(0).s4);
     LoadV128Const(e, 0, vec128i(0x40407FFFu));
-    e.fminnm(VReg(d).s4, VReg(d).s4, VReg(0).s4);
+    e.fmin(VReg(d).s4, VReg(d).s4, VReg(0).s4);
+    LoadV128Const(e, 0, vec128i(0x403F8000u));
+    e.fmaxnm(VReg(d).s4, VReg(d).s4, VReg(0).s4);
     // TBL: extract low 2 bytes from lanes 0,1 -> pack into lane 3.
     // TBL ctrl for PACK_SHORT_2: bytes 12-15={0x04,0x05,0x00,0x01}, rest=0xFF
     vec128_t ctrl;
@@ -1323,10 +1429,13 @@ struct PACK : Sequence<PACK, I<OPCODE_PACK, V128Op, V128Op, V128Op>> {
     assert_true(i.src2.value->IsConstantZero());
     int s = SrcVReg(e, i.src1, 2);
     int d = i.dest.reg().getIdx();
+    // A NaN packs as 0x8000, as in EmitSHORT_2.
     LoadV128Const(e, 0, vec128i(0x403F8001u));
-    e.fmaxnm(VReg(d).s4, VReg(s).s4, VReg(0).s4);
+    e.fmax(VReg(d).s4, VReg(s).s4, VReg(0).s4);
     LoadV128Const(e, 0, vec128i(0x40407FFFu));
-    e.fminnm(VReg(d).s4, VReg(d).s4, VReg(0).s4);
+    e.fmin(VReg(d).s4, VReg(d).s4, VReg(0).s4);
+    LoadV128Const(e, 0, vec128i(0x403F8000u));
+    e.fmaxnm(VReg(d).s4, VReg(d).s4, VReg(0).s4);
     // TBL ctrl for PACK_SHORT_4: bytes 8-11={0x04,0x05,0x00,0x01},
     // 12-15={0x0C,0x0D,0x08,0x09}
     vec128_t ctrl;
@@ -1337,14 +1446,14 @@ struct PACK : Sequence<PACK, I<OPCODE_PACK, V128Op, V128Op, V128Op>> {
   }
   // Inline Xenos float→half conversion for 4 float32 lanes in v0.
   // Xenos half saturates to 0x7FFF instead of producing IEEE inf/NaN.
-  // Denormals flush to zero (preserve_denormal=false).
-  // If round_to_even is true, applies round-to-nearest-even before truncation.
+  // Denormals flush to zero (preserve_denormal=false) and the mantissa is
+  // truncated, for FLOAT16_2 and FLOAT16_4 alike: the console does not round
+  // (edge 70a9d5ccf, console captures in instr_vpkd3d128.s).
   // Result: 4 halfwords in the low 16 bits of each 32-bit lane in v1.
   // Clobbers v0-v3, w0 and `tmp`, which holds the sign across the conversion
   // because v0-v3 are all in use. The caller's dest serves: it is written only
   // once the conversion is done.
-  static void EmitFloatToXenosHalf4(A64Emitter& e, bool round_to_even,
-                                    int tmp) {
+  static void EmitFloatToXenosHalf4(A64Emitter& e, int tmp) {
     // v0 = input float32 bits.  Extract sign, compute abs.
     e.ushr(VReg(tmp).s4, VReg(0).s4, 31);
     e.shl(VReg(tmp).s4, VReg(tmp).s4, 15);  // tmp = sign at bit 15
@@ -1357,16 +1466,6 @@ struct PACK : Sequence<PACK, I<OPCODE_PACK, V128Op, V128Op, V128Op>> {
     // result = abs + 0xC8000000 (subtract 112 from float exponent, unsigned)
     LoadV128Const(e, 2, vec128i(0xC8000000u));
     e.add(VReg(2).s4, VReg(0).s4, VReg(2).s4);  // v2 = rebiased
-
-    if (round_to_even) {
-      // Round to nearest even: result += 0xFFF + ((result >> 13) & 1)
-      e.ushr(VReg(3).s4, VReg(2).s4, 13);
-      e.movi(VReg(1).s4, 1);
-      e.and_(VReg(3).b16, VReg(3).b16, VReg(1).b16);  // (result>>13)&1
-      LoadV128Const(e, 1, vec128i(0xFFFu));
-      e.add(VReg(3).s4, VReg(3).s4, VReg(1).s4);  // 0xFFF + bit
-      e.add(VReg(2).s4, VReg(2).s4, VReg(3).s4);  // rounded
-    }
 
     // Shift and mask to 15 bits.
     e.ushr(VReg(2).s4, VReg(2).s4, 13);
@@ -1401,7 +1500,7 @@ struct PACK : Sequence<PACK, I<OPCODE_PACK, V128Op, V128Op, V128Op>> {
     int s = i.src1.reg().getIdx();
     int d = i.dest.reg().getIdx();
     e.mov(VReg(0).b16, VReg(s).b16);
-    EmitFloatToXenosHalf4(e, false, d);
+    EmitFloatToXenosHalf4(e, d);
     // v1 has halfs in s[0..3].  FLOAT16_2 uses only lanes 0,1.
     // Output: h[7]=half(f32[0]), h[6]=half(f32[1]), rest=0.
     // Narrow to halfwords, swap within word pairs, place at top of vector.
@@ -1416,7 +1515,7 @@ struct PACK : Sequence<PACK, I<OPCODE_PACK, V128Op, V128Op, V128Op>> {
       vec128_t result = {};
       for (int idx = 0; idx < 4; ++idx) {
         result.u16[7 - (idx ^ 2)] =
-            float_to_xenos_half(i.src1.constant().f32[idx], false, true);
+            float_to_xenos_half(i.src1.constant().f32[idx]);
       }
       LoadV128Const(e, i.dest.reg().getIdx(), result);
       return;
@@ -1424,7 +1523,7 @@ struct PACK : Sequence<PACK, I<OPCODE_PACK, V128Op, V128Op, V128Op>> {
     int s = i.src1.reg().getIdx();
     int d = i.dest.reg().getIdx();
     e.mov(VReg(0).b16, VReg(s).b16);
-    EmitFloatToXenosHalf4(e, true, d);
+    EmitFloatToXenosHalf4(e, d);
     // v1 has halfs in s[0..3].  Output mapping:
     //   idx0→h[5], idx1→h[4], idx2→h[7], idx3→h[6]
     // = upper 64 bits with within-word swap, lower 64 bits zero.
@@ -1440,34 +1539,32 @@ struct PACK : Sequence<PACK, I<OPCODE_PACK, V128Op, V128Op, V128Op>> {
     int s = SrcVReg(e, i.src1, 2);
     int d = i.dest.reg().getIdx();
 
-    // Clamp to valid range: fmaxnm(src, min) then fminnm(result, max).
-    // fmaxnm clamps NaN to min (NaN packs as the minimum value).
+    // Clamp to valid range: fmax(src, min) then fmin(result, max).
+    // FMAX and FMIN propagate NaNs; trailing fmaxnm replaces NaN with the
+    // field minimum (0x200 for XYZ, 0 for W) without affecting finite values.
     // XYZ min=0x403FFE01 (-511), max=0x404001FF (+511)
     // W   min=0x40400000 (0),    max=0x40400003 (+3)
-    e.mov(e.x0, 0x403FFE01403FFE01ull);
-    e.fmov(DReg(0), e.x0);
-    e.mov(e.x0, 0x40400000403FFE01ull);
-    e.ins(VReg(0).d2[1], e.x0);
-    e.fmaxnm(VReg(d).s4, VReg(s).s4, VReg(0).s4);
+    LoadV128Const(e, 0, V128FromU64(0x403FFE01403FFE01ull,
+                                    0x40400000403FFE01ull));
+    e.fmax(VReg(d).s4, VReg(s).s4, VReg(0).s4);
 
-    e.mov(e.x0, 0x404001FF404001FFull);
-    e.fmov(DReg(0), e.x0);
-    e.mov(e.x0, 0x40400003404001FFull);
-    e.ins(VReg(0).d2[1], e.x0);
-    e.fminnm(VReg(d).s4, VReg(d).s4, VReg(0).s4);
+    LoadV128Const(e, 0, V128FromU64(0x404001FF404001FFull,
+                                    0x40400003404001FFull));
+    e.fmin(VReg(d).s4, VReg(d).s4, VReg(0).s4);
+
+    // A NaN kept by the clamp packs as the minimum, 0x200, and 0 in W.
+    LoadV128Const(e, 0, V128FromU64(0x403FFE00403FFE00ull,
+                                    0x40400000403FFE00ull));
+    e.fmaxnm(VReg(d).s4, VReg(d).s4, VReg(0).s4);
 
     // Mask to extract encoded integer bits: {0x3FF, 0x3FF, 0x3FF, 0x3}
-    e.mov(e.x0, 0x000003FF000003FFull);
-    e.fmov(DReg(0), e.x0);
-    e.mov(e.x0, 0x00000003000003FFull);
-    e.ins(VReg(0).d2[1], e.x0);
+    LoadV128Const(e, 0, V128FromU64(0x000003FF000003FFull,
+                                    0x00000003000003FFull));
     e.and_(VReg(d).b16, VReg(d).b16, VReg(0).b16);
 
     // Variable left-shift to position each field: {<<0, <<10, <<20, <<30}
-    e.mov(e.x0, 0x0000000A00000000ull);  // {0, 10}
-    e.fmov(DReg(0), e.x0);
-    e.mov(e.x0, 0x0000001E00000014ull);  // {20, 30}
-    e.ins(VReg(0).d2[1], e.x0);
+    LoadV128Const(e, 0, V128FromU64(0x0000000A00000000ull,
+                                    0x0000001E00000014ull));
     e.ushl(VReg(d).s4, VReg(d).s4, VReg(0).s4);
 
     // OR-fold all 4 lanes into one packed value.
@@ -1483,20 +1580,23 @@ struct PACK : Sequence<PACK, I<OPCODE_PACK, V128Op, V128Op, V128Op>> {
     int s = SrcVReg(e, i.src1, 2);
     int d = i.dest.reg().getIdx();
 
-    // Clamp: fmaxnm(src, min) then fminnm(result, max).
+    // Clamp: fmax(src, min) then fmin(result, max).
+    // FMAX and FMIN propagate NaNs; trailing fmaxnm replaces NaN with the
+    // field minimum (0x80000 for XYZ, 0 for W) without affecting finite values.
     // XYZ min=0x40400000+(-524287)=0x40380001, max=0x40400000+524287=0x4047FFFF
     // W   min=0x40400000+0=0x40400000, max=0x40400000+15=0x4040000F
-    e.mov(e.x0, 0x4038000140380001ull);
-    e.fmov(DReg(0), e.x0);
-    e.mov(e.x0, 0x4040000040380001ull);
-    e.ins(VReg(0).d2[1], e.x0);
-    e.fmaxnm(VReg(d).s4, VReg(s).s4, VReg(0).s4);
+    LoadV128Const(e, 0, V128FromU64(0x4038000140380001ull,
+                                    0x4040000040380001ull));
+    e.fmax(VReg(d).s4, VReg(s).s4, VReg(0).s4);
 
-    e.mov(e.x0, 0x4047FFFF4047FFFFull);
-    e.fmov(DReg(0), e.x0);
-    e.mov(e.x0, 0x4040000F4047FFFFull);
-    e.ins(VReg(0).d2[1], e.x0);
-    e.fminnm(VReg(d).s4, VReg(d).s4, VReg(0).s4);
+    LoadV128Const(e, 0, V128FromU64(0x4047FFFF4047FFFFull,
+                                    0x4040000F4047FFFFull));
+    e.fmin(VReg(d).s4, VReg(d).s4, VReg(0).s4);
+
+    // A NaN kept by the clamp packs as the minimum, 0x80000, and 0 in W.
+    LoadV128Const(e, 0, V128FromU64(0x4038000040380000ull,
+                                    0x4040000040380000ull));
+    e.fmaxnm(VReg(d).s4, VReg(d).s4, VReg(0).s4);
 
     // Extract clamped values to GPRs: mask low bits from magic float encoding.
     // XYZ: & 0xFFFFF (20 bits), W: & 0xF (4 bits)
@@ -1810,18 +1910,14 @@ struct UNPACK : Sequence<UNPACK, I<OPCODE_UNPACK, V128Op, V128Op>> {
     e.dup(VReg(0).s4, VReg(s).s4[3]);
 
     // Mask per-lane bit fields: {0x3FF, 0xFFC00, 0x3FF00000, 0xC0000000}
-    e.mov(e.x0, 0x000FFC00000003FFull);
-    e.fmov(DReg(1), e.x0);
-    e.mov(e.x0, 0xC00000003FF00000ull);
-    e.ins(VReg(1).d2[1], e.x0);
+    LoadV128Const(e, 1, V128FromU64(0x000FFC00000003FFull,
+                                    0xC00000003FF00000ull));
     e.and_(VReg(0).b16, VReg(0).b16, VReg(1).b16);
 
     // Variable right-shift to align each field to bit 0.
     // Shift counts: {0, -10, -20, -30} (negative = right shift for ushl).
-    e.mov(e.x0, 0xFFFFFFF600000000ull);  // {0, -10}
-    e.fmov(DReg(1), e.x0);
-    e.mov(e.x0, 0xFFFFFFE2FFFFFFECull);  // {-20, -30}
-    e.ins(VReg(1).d2[1], e.x0);
+    LoadV128Const(e, 1, V128FromU64(0xFFFFFFF600000000ull,
+                                    0xFFFFFFE2FFFFFFECull));
     e.ushl(VReg(0).s4, VReg(0).s4, VReg(1).s4);
 
     // Sign-extend XYZ from 10-bit via shl 22 + sshr 22.
@@ -1831,10 +1927,8 @@ struct UNPACK : Sequence<UNPACK, I<OPCODE_UNPACK, V128Op, V128Op>> {
     e.sshr(VReg(0).s4, VReg(0).s4, 22);
 
     // Add magic constants: {3.0, 3.0, 3.0, 1.0}
-    e.mov(e.x0, 0x4040000040400000ull);
-    e.fmov(DReg(1), e.x0);
-    e.mov(e.x0, 0x3F80000040400000ull);
-    e.ins(VReg(1).d2[1], e.x0);
+    LoadV128Const(e, 1, V128FromU64(0x4040000040400000ull,
+                                    0x3F80000040400000ull));
     e.add(VReg(0).s4, VReg(0).s4, VReg(1).s4);
 
     // Overflow check: XYZ == 0x403FFE00 → QNaN (0x7FC00000).
@@ -1963,7 +2057,8 @@ struct LVL_V128 : Sequence<LVL_V128, I<OPCODE_LVL, V128Op, I64Op>> {
     // Inline LVL using TBL.  The bswap-within-lanes base pattern plus the
     // address offset gives a TBL control vector.  Indices >= 16 naturally
     // produce zero from TBL, which is the correct LVL behaviour.
-    auto addr = ComputeMemoryAddress(e, i.src1);
+    // LVL/LVR/STVL/STVR are X-form vector accesses; keep skip_physical_skew=false.
+    auto addr = ComputeMemoryAddress(e, i.src1, /*skip_physical_skew=*/false);
     int d = i.dest.reg().getIdx();
 
     // x0 = host address
@@ -1994,7 +2089,8 @@ struct LVR_V128 : Sequence<LVR_V128, I<OPCODE_LVR, V128Op, I64Op>> {
     // Indices 0-15 read zeros (from v0), 16-31 read mem (from v1).
     // base + offset produces indices > 15 exactly where LVR should output
     // the memory bytes, and <= 15 where it should output zero.
-    auto addr = ComputeMemoryAddress(e, i.src1);
+    // LVL/LVR/STVL/STVR are X-form vector accesses; keep skip_physical_skew=false.
+    auto addr = ComputeMemoryAddress(e, i.src1, /*skip_physical_skew=*/false);
     int d = i.dest.reg().getIdx();
     // Unqualified Label here is hir::Label.
     Xbyak_aarch64::Label endpoint;
@@ -2050,27 +2146,27 @@ static void EmitPartialVectorStore(A64Emitter& e,
   e.b(done);
 
   e.L(from8);
-  e.sub(e.w6, count, 8);
+  e.sub(e.w14, count, 8);
   e.ldr(e.x3, ptr(src));
   e.str(e.x3, ptr(dst));
-  e.ldr(e.x3, ptr(src, e.x6));
-  e.str(e.x3, ptr(dst, e.x6));
+  e.ldr(e.x3, ptr(src, e.x14));
+  e.str(e.x3, ptr(dst, e.x14));
   e.b(done);
 
   e.L(from4);
-  e.sub(e.w6, count, 4);
+  e.sub(e.w14, count, 4);
   e.ldr(e.w3, ptr(src));
   e.str(e.w3, ptr(dst));
-  e.ldr(e.w3, ptr(src, e.x6));
-  e.str(e.w3, ptr(dst, e.x6));
+  e.ldr(e.w3, ptr(src, e.x14));
+  e.str(e.w3, ptr(dst, e.x14));
   e.b(done);
 
   e.L(from2);
-  e.sub(e.w6, count, 2);
+  e.sub(e.w14, count, 2);
   e.ldrh(e.w3, ptr(src));
   e.strh(e.w3, ptr(dst));
-  e.ldrh(e.w3, ptr(src, e.x6));
-  e.strh(e.w3, ptr(dst, e.x6));
+  e.ldrh(e.w3, ptr(src, e.x14));
+  e.strh(e.w3, ptr(dst, e.x14));
   e.b(done);
 
   e.L(from1);
@@ -2089,19 +2185,29 @@ struct STVL_V128 : Sequence<STVL_V128, I<OPCODE_STVL, VoidOp, I64Op, V128Op>> {
     // the head of the byte-swapped source. That is 16 - offset bytes ending at
     // the block boundary, so it is one contiguous copy.
     int s = SrcVReg(e, i.src2, 0);
-
-    // Stash rev32(src) so its bytes can be addressed individually.
     e.rev32(VReg(0).b16, VReg(s).b16);
+
+    // STVL is an X-form vector access; keep skip_physical_skew=false.
+    auto addr = ComputeMemoryAddress(e, i.src1, /*skip_physical_skew=*/false);
+    e.add(e.x0, e.GetMembaseReg(), addr);
+
+    auto& unaligned = e.NewCachedLabel();
+    auto& done = e.NewCachedLabel();
+    e.tst(e.x0, 0xF);
+    e.b(Xbyak_aarch64::NE, unaligned);
+    e.str(QReg(0), ptr(e.x0));
+    e.b(done);
+
+    e.L(unaligned);
+    // Stash rev32(src) so its bytes can be addressed individually.
     e.str(QReg(0),
           ptr(e.sp, static_cast<uint32_t>(StackLayout::GUEST_SCRATCH)));
-
-    auto addr = ComputeMemoryAddress(e, i.src1);
-    e.add(e.x0, e.GetMembaseReg(), addr);
     e.and_(e.w2, e.w0, 0xF);
     e.mov(e.w1, 16);
     e.sub(e.w2, e.w1, e.w2);
     e.add(e.x1, e.sp, static_cast<uint32_t>(StackLayout::GUEST_SCRATCH));
     EmitPartialVectorStore(e, e.x0, e.x1, e.w2);
+    e.L(done);
   }
 };
 EMITTER_OPCODE_TABLE(OPCODE_STVL, STVL_V128);
@@ -2114,19 +2220,24 @@ struct STVR_V128 : Sequence<STVR_V128, I<OPCODE_STVR, VoidOp, I64Op, V128Op>> {
     // Store bytes 0..offset-1 of the block from the tail of the byte-swapped
     // source, again contiguous. offset == 0 stores nothing, which matters:
     // memcpy tails use stvrx on an address that can sit one past a valid page.
-    int s = SrcVReg(e, i.src2, 0);
+    // STVR is an X-form vector access; keep skip_physical_skew=false.
+    auto addr = ComputeMemoryAddress(e, i.src1, /*skip_physical_skew=*/false);
+    e.add(e.x0, e.GetMembaseReg(), addr);
 
+    auto& done = e.NewCachedLabel();
+    e.tst(e.x0, 0xF);
+    e.b(Xbyak_aarch64::EQ, done);
+
+    int s = SrcVReg(e, i.src2, 0);
     e.rev32(VReg(0).b16, VReg(s).b16);
     e.str(QReg(0),
           ptr(e.sp, static_cast<uint32_t>(StackLayout::GUEST_SCRATCH)));
-
-    auto addr = ComputeMemoryAddress(e, i.src1);
-    e.add(e.x0, e.GetMembaseReg(), addr);
     e.and_(e.w2, e.w0, 0xF);
     e.and_(e.x0, e.x0, ~0xFull);
     e.add(e.x1, e.sp, static_cast<uint32_t>(StackLayout::GUEST_SCRATCH) + 16);
     e.sub(e.x1, e.x1, e.x2);
     EmitPartialVectorStore(e, e.x0, e.x1, e.w2);
+    e.L(done);
   }
 };
 EMITTER_OPCODE_TABLE(OPCODE_STVR, STVR_V128);

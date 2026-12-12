@@ -9,6 +9,9 @@
 
 #include "xenia/cpu/processor.h"
 
+#include <algorithm>
+#include <thread>
+
 #include "xenia/base/assert.h"
 #include "xenia/base/atomic.h"
 #include "xenia/base/byte_order.h"
@@ -52,6 +55,12 @@ DEFINE_path(trace_function_data_path, "", "File to write trace data to.",
             "CPU");
 DEFINE_bool(break_on_start, false, "Break into the debugger on startup.",
             "CPU");
+DEFINE_bool(
+    vscr_sat_census, true,
+    "Elide AltiVec VSCR[SAT] updates when static module census proves no "
+    "loaded module executes mfvscr and dynamic code is disabled. Set false "
+    "to always track VSCR[SAT].",
+    "CPU");
 
 namespace xe {
 namespace kernel {
@@ -257,20 +266,53 @@ void Processor::PreLaunch() {
   }
 }
 
+namespace {
+bool IsKernelTrampolineModule(const Module* module) {
+  constexpr std::string_view kTrampolineSuffix = "_trampoline";
+  const std::string& mod_name = module->name();
+  return !module->is_executable() &&
+         mod_name.size() >= kTrampolineSuffix.size() &&
+         mod_name.compare(mod_name.size() - kTrampolineSuffix.size(),
+                          kTrampolineSuffix.size(), kTrampolineSuffix) == 0;
+}
+}  // namespace
+
 bool Processor::AddModule(std::unique_ptr<Module> module) {
-  auto global_lock = global_critical_region_.Acquire();
-  modules_.push_back(std::move(module));
+  if (!module) {
+    return false;
+  }
+  Module* added = module.get();
+  bool triggers_vscr_observable = false;
+  {
+    auto global_lock = global_critical_region_.Acquire();
+    modules_.push_back(std::move(module));
+    if (added != builtin_module_) {
+      if (auto* xex = dynamic_cast<XexModule*>(added)) {
+        if (!xex->is_patch() && xex->ReadsVscr()) {
+          triggers_vscr_observable = true;
+        }
+      } else if (!IsKernelTrampolineModule(added)) {
+        // Any non-XEX module (e.g. ElfModule, executable RawModule, late
+        // runtime module) cannot be statically proven free of mfvscr.
+        triggers_vscr_observable = true;
+      }
+    }
+  }
+  if (triggers_vscr_observable) {
+    OnModuleReadsVscr();
+  }
   return true;
 }
 
-void Processor::RemoveModule(const std::string_view name) {
+void Processor::RemoveModule(const Module* module) {
   auto global_lock = global_critical_region_.Acquire();
 
-  auto itr =
-      std::find_if(modules_.cbegin(), modules_.cend(),
-                   [name](std::unique_ptr<xe::cpu::Module> const& module) {
-                     return module->name() == name;
-                   });
+  // A title update has the same name as the module it patches.
+  auto itr = std::find_if(
+      modules_.cbegin(), modules_.cend(),
+      [module](std::unique_ptr<xe::cpu::Module> const& entry) {
+        return entry.get() == module;
+      });
 
   if (itr != modules_.cend()) {
     const std::vector<uint32_t> addressed_functions =
@@ -533,6 +575,150 @@ uint32_t Processor::SweptCodeEnd(uint32_t address) {
   return address + uint32_t(range->second - key);
 }
 
+namespace {
+struct PendingDataFault {
+  Processor* processor;
+  uint32_t pc;
+  bool is_store;
+  uint32_t address;
+  uint64_t host_address;
+};
+thread_local PendingDataFault pending_data_fault;
+
+[[noreturn]] void GuestDataFaultThunk() {
+  const PendingDataFault fault = pending_data_fault;
+  auto* thread_state = ThreadState::Get();
+  auto* processor = fault.processor;
+  if (thread_state && processor) {
+    auto* context = thread_state->context();
+    if (auto hook = processor->data_fault_hook()) {
+      const uint32_t resume_address =
+          hook(context, fault.pc, fault.is_store, fault.address);
+      if (resume_address) {
+        processor->ExecuteRaw(thread_state, resume_address);
+        XELOGE(
+            "Guest access violation at {:08X}: the code the handler continued "
+            "at, {:08X}, returned",
+            fault.pc, resume_address);
+      }
+    }
+    if (auto crash_hook = processor->guest_crash_hook()) {
+      crash_hook(fault.pc, fault.is_store, fault.host_address);
+    }
+  }
+  while (true) {
+    xe::threading::NanoSleep(int64_t(1'000'000'000));
+  }
+}
+}  // namespace
+
+bool Processor::HandleGuestDataFault(Exception* ex,
+                                     GuestFunction* guest_function) {
+  if (!ex || ex->code() != Exception::Code::kAccessViolation ||
+      !guest_function || !data_fault_hook() || !ThreadState::Get()) {
+    return false;
+  }
+  if (is_debugger_attached() || debugging::IsDebuggerAttached()) {
+    return false;
+  }
+  const uint64_t fault_offset =
+      ex->fault_address() -
+      reinterpret_cast<uint64_t>(memory()->virtual_membase());
+  if (fault_offset > UINT32_MAX) {
+    return false;
+  }
+  const uint32_t pc = guest_function->MapMachineCodeToGuestAddress(ex->pc());
+  const bool is_store = ex->access_violation_operation() ==
+                        Exception::AccessViolationOperation::kWrite;
+  XELOGW("Guest {} at {:08X} faulted at {:08X}, delivering it to the guest",
+         is_store ? "store" : "load", pc, uint32_t(fault_offset));
+  pending_data_fault = {this, pc, is_store, uint32_t(fault_offset),
+                        ex->fault_address()};
+  DivertToThunk(ex, &GuestDataFaultThunk);
+  return true;
+}
+
+Function* Processor::ResolveCallTarget(ppc::PPCContext* context,
+                                       uint32_t* address) {
+  Function* function = ResolveFunction(*address);
+  while (!function || !function->is_guest()) {
+    const CodeFaultHook hook = code_fault_hook();
+    const uint32_t resume_address = hook ? hook(context, *address) : 0;
+    if (!resume_address) {
+      return nullptr;
+    }
+    *address = resume_address;
+    function = ResolveFunction(*address);
+  }
+  return function;
+}
+
+size_t Processor::ResolveFunctionsInParallel(
+    const std::vector<uint32_t>& addresses) {
+  if (addresses.empty()) {
+    return 0;
+  }
+  const uint32_t hw_threads = std::thread::hardware_concurrency();
+  const size_t worker_count = std::min<size_t>(
+      addresses.size(),
+      std::clamp<uint32_t>(hw_threads ? hw_threads : 4u, 1u, 8u));
+  if (worker_count <= 1 || addresses.size() < 8) {
+    size_t resolved = 0;
+    for (uint32_t addr : addresses) {
+      if (ResolveFunction(addr)) {
+        ++resolved;
+      }
+    }
+    return resolved;
+  }
+  std::atomic<size_t> next_index{0};
+  std::atomic<size_t> resolved_count{0};
+  auto worker_fn = [&]() {
+    while (true) {
+      const size_t idx = next_index.fetch_add(1, std::memory_order_relaxed);
+      if (idx >= addresses.size()) {
+        break;
+      }
+      if (ResolveFunction(addresses[idx])) {
+        resolved_count.fetch_add(1, std::memory_order_relaxed);
+      }
+    }
+  };
+  std::vector<std::thread> workers;
+  workers.reserve(worker_count - 1);
+  for (size_t w = 1; w < worker_count; ++w) {
+    workers.emplace_back(worker_fn);
+  }
+  worker_fn();
+  for (auto& w : workers) {
+    w.join();
+  }
+  return resolved_count.load(std::memory_order_relaxed);
+}
+
+void Processor::SetJitProfileFilter(const Module* module, uint32_t low_address,
+                                    uint32_t high_address) {
+  std::lock_guard<std::mutex> lock(jprof_mutex_);
+  jprof_module_ = module;
+  jprof_low_addr_ = low_address;
+  jprof_high_addr_ = high_address;
+  if (!module) {
+    jprof_pending_addresses_.clear();
+  }
+  jprof_filter_active_.store(module != nullptr && low_address < high_address,
+                             std::memory_order_release);
+}
+
+void Processor::DrainJitProfileAddresses(std::vector<uint32_t>& out) {
+  std::lock_guard<std::mutex> lock(jprof_mutex_);
+  if (jprof_pending_addresses_.empty()) {
+    return;
+  }
+  out.insert(out.end(), jprof_pending_addresses_.begin(),
+             jprof_pending_addresses_.end());
+  jprof_pending_addresses_.clear();
+}
+
 Function* Processor::ResolveFunction(uint32_t address) {
   Entry* entry;
   Entry::Status status = entry_table_.GetOrCreate(address, &entry);
@@ -551,6 +737,7 @@ Function* Processor::ResolveFunction(uint32_t address) {
     }
     constexpr uint32_t kMaxCompileAttempts = 4;
     for (uint32_t attempt = 1;; ++attempt) {
+      const bool vscr_at_start = vscr_sat_observable();
       // Grab symbol declaration.
       auto function = module ? LookupFunction(module, address) : nullptr;
       const bool defined = function && DemandFunction(function);
@@ -576,15 +763,19 @@ Function* Processor::ResolveFunction(uint32_t address) {
         swept = defined && SweptSince(function, sweep_count);
         EndCompile(sweep_count);
       }
+      const bool vscr_stale =
+          defined && !vscr_at_start && vscr_sat_observable();
       if (!defined) {
         entry_table_.MarkFailed(entry);
         return nullptr;
       }
-      if (swept) {
+      if (swept || vscr_stale) {
         // The module would hand back the same already defined symbol.
         module->ForgetSymbol(address);
         if (attempt < kMaxCompileAttempts) {
-          sweep_count = BeginCompile();
+          if (dynamic) {
+            sweep_count = BeginCompile();
+          }
           continue;
         }
         // Code the guest keeps rewriting runs once for the callers waiting on
@@ -598,6 +789,12 @@ Function* Processor::ResolveFunction(uint32_t address) {
       entry_table_.MarkReady(entry, function, function->end_address());
       if (dynamic) {
         RecordDynamicCode(function);
+      } else if (jprof_filter_active_.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> jprof_lock(jprof_mutex_);
+        if (module == jprof_module_ && !(address & 3) &&
+            address >= jprof_low_addr_ && address < jprof_high_addr_) {
+          jprof_pending_addresses_.push_back(address);
+        }
       }
       return function;
     }
@@ -625,12 +822,119 @@ Module* Processor::LookupModule(uint32_t address) {
   return nullptr;
 }
 
-void Processor::EnableDynamicCode() {
-  auto global_lock = global_critical_region_.Acquire();
-  if (!dynamic_code_module_) {
-    dynamic_code_module_ = std::make_unique<DynamicCodeModule>(this);
+void Processor::InvalidateCompiledFunctionsForVscr() {
+  std::vector<uint32_t> forgotten_addresses;
+  {
+    auto global_lock = global_critical_region_.Acquire();
+    code_sweep_count_.fetch_add(1, std::memory_order_seq_cst);
+    for (Function* function : entry_table_.DeleteRange(0u, 0xFFFFFFFFu)) {
+      if (!function || !function->is_guest()) {
+        continue;
+      }
+      if (function->module() && function->module() != builtin_module_) {
+        function->module()->ForgetSymbol(function->address());
+        forgotten_addresses.push_back(function->address());
+      }
+    }
   }
-  dynamic_code_enabled_.store(true, std::memory_order_relaxed);
+  if (backend_ && !forgotten_addresses.empty()) {
+    for (uint32_t addr : forgotten_addresses) {
+      backend_->InvalidateDynamicCalls(addr, addr);
+    }
+  }
+  if (!forgotten_addresses.empty()) {
+    XELOGI(
+        "Processor: invalidated {} compiled guest function(s) after late "
+        "VSCR[SAT] observability transition",
+        forgotten_addresses.size());
+  }
+}
+
+void Processor::OnModuleReadsVscr() {
+  bool need_invalidation = false;
+  {
+    auto global_lock = global_critical_region_.Acquire();
+    need_invalidation =
+        !vscr_sat_observable_.exchange(true, std::memory_order_acq_rel);
+  }
+  if (need_invalidation) {
+    InvalidateCompiledFunctionsForVscr();
+  }
+}
+
+void Processor::EnableDynamicCode() {
+  bool need_invalidation = false;
+  {
+    auto global_lock = global_critical_region_.Acquire();
+    if (!dynamic_code_module_) {
+      dynamic_code_module_ = std::make_unique<DynamicCodeModule>(this);
+    }
+    const bool was_dynamic_code_enabled =
+        dynamic_code_enabled_.exchange(true, std::memory_order_acq_rel);
+    const bool was_vscr_observable =
+        vscr_sat_observable_.load(std::memory_order_acquire);
+    vscr_sat_observable_.store(true, std::memory_order_release);
+    // Invalidate pre-compiled guest functions (e.g. tail-only A64 functions
+    // compiled with uses_stackpoints_=false) on dynamic_code_enabled_:
+    // false -> true regardless of whether vscr_sat_observable_ was already
+    // true (P2-2).
+    need_invalidation = !was_dynamic_code_enabled || !was_vscr_observable;
+  }
+  if (need_invalidation) {
+    InvalidateCompiledFunctionsForVscr();
+  }
+}
+
+void Processor::BeginVscrSatCensus() {
+  vscr_sat_observable_.store(true, std::memory_order_release);
+}
+
+void Processor::FinishVscrSatCensus() {
+  auto global_lock = global_critical_region_.Acquire();
+  bool observable = !cvars::vscr_sat_census ||
+                    dynamic_code_enabled_.load(std::memory_order_acquire);
+  bool saw_xex = false;
+  if (!observable) {
+    constexpr std::string_view kTrampolineSuffix = "_trampoline";
+    for (const auto& module : modules_) {
+      if (module.get() == builtin_module_) {
+        continue;
+      }
+      if (auto* xex = dynamic_cast<XexModule*>(module.get())) {
+        if (xex->is_patch()) {
+          continue;
+        }
+        saw_xex = true;
+        if (xex->ReadsVscr()) {
+          observable = true;
+          break;
+        }
+        continue;
+      }
+      // KernelModule registers non-executable "*_trampoline" RawModules that
+      // only emit `sc; blr` import stubs and never execute guest mfvscr.
+      // Any other non-XEX module (e.g. ElfModule or executable RawModule)
+      // remains conservative.
+      const std::string& mod_name = module->name();
+      const bool is_kernel_trampoline =
+          !module->is_executable() &&
+          mod_name.size() >= kTrampolineSuffix.size() &&
+          mod_name.compare(mod_name.size() - kTrampolineSuffix.size(),
+                           kTrampolineSuffix.size(), kTrampolineSuffix) == 0;
+      if (is_kernel_trampoline) {
+        continue;
+      }
+      observable = true;
+      break;
+    }
+    if (!saw_xex) {
+      observable = true;
+    }
+  }
+  vscr_sat_observable_.store(observable, std::memory_order_release);
+  XELOGI("Processor: VSCR[SAT] census complete (observable={}, census={})",
+         observable ? "true" : "false",
+         cvars::vscr_sat_census ? "on" : "off");
 }
 
 Function* Processor::LookupFunction(uint32_t address) {
@@ -766,28 +1070,70 @@ uint64_t Processor::Execute(ThreadState* thread_state, uint32_t address,
 
 bool Processor::Save(ByteStream* stream) {
   stream->Write(kProcessorSaveSignature);
+  if (backend_ && !backend_->Save(stream)) {
+    return false;
+  }
   return true;
 }
 
 bool Processor::Restore(ByteStream* stream) {
-  if (stream->Read<uint32_t>() != kProcessorSaveSignature) {
+  if (stream->Read<uint32_t>() != kProcessorSaveSignature ||
+      stream->has_error()) {
     XELOGE("Processor::Restore - Invalid magic value!");
     return false;
   }
+  if (backend_ && !backend_->Restore(stream)) {
+    XELOGE("Processor::Restore - Backend restore failed!");
+    return false;
+  }
 
-  // Clear cached thread data for zombie threads.
-  std::vector<uint32_t> to_delete;
-  for (auto& it : thread_debug_infos_) {
-    if (it.second->state == ThreadDebugInfo::State::kZombie) {
-      it.second->thread_handle = 0;
-      to_delete.push_back(it.first);
+  {
+    auto global_lock = global_critical_region_.Acquire();
+    // Invalidate any compiled dynamic-code functions before Memory::Restore
+    // overwrites guest RAM so stale JIT code, indirection slots, and patched
+    // direct-call / PIC sites targeting or owned by dynamic code are never
+    // executed post-restore. Runs in O(|dynamic_code_pieces_|) and leaves
+    // static XEX PIC sites warm when dynamic code is not in use.
+    if (dynamic_code_enabled_.load(std::memory_order_acquire) ||
+        !dynamic_code_pieces_.empty()) {
+      code_sweep_count_.fetch_add(1, std::memory_order_seq_cst);
+      std::vector<uint32_t> dynamic_addrs;
+      dynamic_addrs.reserve(dynamic_code_pieces_.size());
+      for (const auto& kv : dynamic_code_pieces_) {
+        dynamic_addrs.push_back(kv.second.function_address);
+      }
+      dynamic_code_pieces_.clear();
+      swept_code_ranges_.clear();
+      std::sort(dynamic_addrs.begin(), dynamic_addrs.end());
+      dynamic_addrs.erase(std::unique(dynamic_addrs.begin(),
+                                      dynamic_addrs.end()),
+                          dynamic_addrs.end());
+      for (uint32_t addr : dynamic_addrs) {
+        for (Function* function : entry_table_.DeleteRange(addr, addr)) {
+          if (function && function->module()) {
+            function->module()->ForgetSymbol(function->address());
+          }
+        }
+        if (backend_) {
+          backend_->InvalidateDynamicCalls(addr, addr);
+        }
+      }
+    }
+
+    // Clear cached thread data for zombie threads.
+    std::vector<uint32_t> to_delete;
+    for (auto& it : thread_debug_infos_) {
+      if (it.second->state == ThreadDebugInfo::State::kZombie) {
+        it.second->thread_handle = 0;
+        to_delete.push_back(it.first);
+      }
+    }
+    for (uint32_t thread_id : to_delete) {
+      thread_debug_infos_.erase(thread_id);
     }
   }
-  for (uint32_t thread_id : to_delete) {
-    thread_debug_infos_.erase(thread_id);
-  }
 
-  return true;
+  return stream->ok();
 }
 
 uint8_t* Processor::AllocateFunctionTraceData(size_t size) {
@@ -1448,7 +1794,20 @@ uint32_t Processor::StepToGuestSafePoint(uint32_t thread_id, bool ignore_host) {
     return 0;
   }
   auto thread_info = QueryThreadDebugInfo(thread_id);
+  if (!thread_info || !thread_info->thread) {
+    return 0;
+  }
   auto thread = thread_info->thread;
+  if (!thread->thread()) {
+    // Cooperative fiber threads have no underlying OS Thread*;
+    // GuestScheduler::Pause() already parked them at a safepoint or yield.
+    auto* ctx =
+        thread->thread_state() ? thread->thread_state()->context() : nullptr;
+    if (!ctx) {
+      return 0;
+    }
+    return ctx->last_safepoint_pc ? ctx->last_safepoint_pc : uint32_t(ctx->lr);
+  }
 
   // Now the fun part begins: Registers are only guaranteed to be synchronized
   // with the PPC context at a basic block boundary. Unfortunately, we most

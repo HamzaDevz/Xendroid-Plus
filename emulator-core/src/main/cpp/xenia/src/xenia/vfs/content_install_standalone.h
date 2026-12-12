@@ -23,12 +23,15 @@ struct ContentProgress {
 // Extract an STFS/SVOD package's inner file tree into the on-disk content tree,
 // kernel-free (no Emulator / kernel_state). Placement is content-type aware:
 // profiles go under kDashboardID with the account XUID as the leaf (so
-// ProfileManager discovers them); everything else (DLC, title updates,
+// ProfileManager discovers them); saved games go under save_xuid, the profile
+// signed in to slot 0 (0 = machine XUID 0), since a game only looks for its
+// saves under the signed-in profile; everything else (DLC, title updates,
 // arcade/GoD) stays under machine XUID 0. Returns X_STATUS (0 == success).
 // Blocking VFS walk -- caller MUST run off the main thread.
 X_STATUS InstallContentPackageStandalone(
     const std::filesystem::path& src_path,
-    const std::filesystem::path& content_root, ContentProgress& progress);
+    const std::filesystem::path& content_root, ContentProgress& progress,
+    uint64_t save_xuid = 0);
 
 struct DiscContentItem {
   std::string inner_path;  // path inside the disc image, e.g. \content\...\pkg
@@ -74,6 +77,12 @@ std::vector<InstalledContentItem> ListInstalledContent(
 X_STATUS DeleteInstalledContent(const std::filesystem::path& content_root,
                                 uint32_t title_id, uint32_t content_type,
                                 const std::string& pkg_dir);
+
+// Renames the packages of title_id under XUID 0 whose names the content calls
+// refuse, which installs before FatxPackageName could leave, and their
+// headers, to names they take. Blocking file I/O.
+void RenameUnusablePackages(const std::filesystem::path& content_root,
+                            uint32_t title_id);
 
 }  // namespace vfs
 }  // namespace xe

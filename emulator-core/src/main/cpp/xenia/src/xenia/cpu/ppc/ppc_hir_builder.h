@@ -13,6 +13,7 @@
 #include "xenia/base/string_buffer.h"
 #include "xenia/cpu/function.h"
 #include "xenia/cpu/hir/hir_builder.h"
+#include "xenia/cpu/ppc/ppc_hle_memory.h"
 
 namespace xe {
 namespace cpu {
@@ -38,7 +39,8 @@ class PPCHIRBuilder : public hir::HIRBuilder {
     // Emit comment nodes.
     EMIT_DEBUG_COMMENTS = 1 << 0,
   };
-  bool Emit(GuestFunction* function, uint32_t flags);
+  bool Emit(GuestFunction* function, uint32_t flags,
+            HleMemoryOp hle_memory_op = HleMemoryOp::kNone);
 
   GuestFunction* function() const { return function_; }
   Function* LookupFunction(uint32_t address);
@@ -62,18 +64,24 @@ class PPCHIRBuilder : public hir::HIRBuilder {
   void UpdateCR(uint32_t n, Value* lhs, bool is_signed = true);
   void UpdateCR(uint32_t n, Value* lhs, Value* rhs, bool is_signed = true);
   void UpdateCR6(Value* src_value);
+  // Whether fcmpu and fcmpo may take the backend's float compares as the CR
+  // bits (MachineInfo::supports_ordered_float_compare, XeniOS 380ba70e4).
+  bool HasOrderedFloatCompares() const;
   Value* LoadFPSCR();
   void StoreFPSCR(Value* value);
   void UpdateFPSCR(Value* result, bool update_cr1);
   void CopyFPSCRToCR1();
   Value* LoadXER();
   void StoreXER(Value* value);
+  // XER[25:31], the lswx/stswx byte count, as an INT64.
+  Value* LoadXERCount();
   // Call before UpdateCR, which copies XER[SO] into the CR field.
   void StoreOV(Value* value);
   Value* LoadCA();
   void StoreCA(Value* value);
   Value* LoadSAT();
   void StoreSAT(Value* value);
+  bool vscr_sat_observable() const { return vscr_sat_observable_; }
 
   Value* LoadGPR(uint32_t reg);
   void StoreGPR(uint32_t reg, Value* value);
@@ -97,6 +105,8 @@ class PPCHIRBuilder : public hir::HIRBuilder {
 
   // Reset each Emit:
   bool with_debug_info_;
+  bool track_fpscr_status_ = false;
+  bool vscr_sat_observable_ = true;
   GuestFunction* function_;
   uint64_t start_address_;
   uint64_t instr_count_;

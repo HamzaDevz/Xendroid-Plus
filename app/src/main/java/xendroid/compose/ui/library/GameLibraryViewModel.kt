@@ -56,6 +56,7 @@ const val EXTRA_DISC_PATHS = "disc_paths"
 /** 15e: what the loading screen shows (the cover as one of this app's own files). */
 const val EXTRA_GAME_NAME = "game_name"
 const val EXTRA_GAME_ART = "game_art"
+const val EXTRA_TITLE_ID = "title_id"
 
 /** Minimum time the pull-to-refresh indicator stays up, so a fast warm-cache rescan
  *  doesn't outrun its reveal animation and leave it visually stuck. */
@@ -549,6 +550,17 @@ class GameLibraryViewModel(
         }
     }
 
+    /** Replaces [oldPath] in place with [newPath] (readable directories only) + rescan. */
+    fun replaceFolder(oldPath: String, newPath: String, onReplaced: (() -> Unit)? = null) {
+        viewModelScope.launch {
+            if (repo.replaceGameDirPath(oldPath, newPath)) {
+                _folders.value = repo.gameDirPaths()
+                onReplaced?.invoke()
+                refresh()
+            }
+        }
+    }
+
     /** Stops scanning [path] (its files stay where they are) + rescan. */
     fun removeFolder(path: String) {
         viewModelScope.launch {
@@ -618,6 +630,7 @@ class GameLibraryViewModel(
             putExtra(EXTRA_DISC_PATHS, discs.map { it.launchUri }.toTypedArray())
             putExtra(EXTRA_GAME_NAME, game.name)
             coverFile(game)?.let { putExtra(EXTRA_GAME_ART, it.absolutePath) }
+            game.titleId?.let { putExtra(EXTRA_TITLE_ID, it) }
             // R4: this launch's own options, with the token that tells the host they are ours.
             if (launchArgs.isNotEmpty()) {
                 putExtra(xendroid.compose.EmulatorHostActivity.EXTRA_LAUNCH_ARGS, launchArgs.toTypedArray())

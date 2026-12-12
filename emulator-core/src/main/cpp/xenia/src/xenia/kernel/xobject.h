@@ -47,12 +47,12 @@ class CooperativeWaiterFifo {
   bool Remove(XThread* thread);
   // True when |thread| is first in line (or no one is queued).
   bool MayAcquire(XThread* thread);
-  bool HasWaiters();
-  // First in line, or null with no waiters queued.
-  XThread* Front();
+  bool HasWaiters() const;
+  size_t Count() const;
+  XThread* Front() const;
 
  private:
-  std::mutex lock_;
+  mutable std::mutex lock_;
   std::deque<XThread*> waiters_;
 };
 
@@ -224,6 +224,14 @@ class XObject {
   bool is_host_object() const { return host_object_; }
   void set_host_object(bool host_object) { host_object_ = host_object; }
 
+  // Internal host infrastructure object (e.g. AudioSystem/GPU/Dispatch
+  // worker threads, pooled I/O events) that lives in-process across XSAV
+  // restores and is re-bound rather than serialized as title state.
+  bool is_internal_kernel_object() const { return internal_kernel_object_; }
+  void set_internal_kernel_object(bool internal_obj) {
+    internal_kernel_object_ = internal_obj;
+  }
+
   template <typename T>
   T* guest_object() {
     return memory()->TranslateVirtual<T*>(guest_object_ptr_);
@@ -232,10 +240,14 @@ class XObject {
   void RetainHandle();
   bool ReleaseHandle();
   void Retain();
+  // Retains unless the last reference is already gone, for a lookup that can
+  // race the object's destruction.
+  bool TryRetain();
   void Release();
   X_STATUS Delete();
 
   virtual bool Save(ByteStream* stream) { return false; }
+  virtual bool PostRestore() { return true; }
   static object_ref<XObject> Restore(KernelState* kernel_state, Type type,
                                      ByteStream* stream);
 
@@ -247,8 +259,15 @@ class XObject {
 
   void SetAttributes(uint32_t obj_attributes_ptr);
 
+  // |interruptible| false keeps a terminate from ending a fiber inside the
+  // wait, for a signaler that writes into the waiter's stack.
   X_STATUS Wait(uint32_t wait_reason, uint32_t processor_mode,
-                uint32_t alertable, uint64_t* opt_timeout);
+                uint32_t alertable, uint64_t* opt_timeout,
+                bool interruptible = true);
+  X_STATUS WaitWithRemainingMs(uint32_t wait_reason, uint32_t processor_mode,
+                               uint32_t alertable,
+                               uint64_t remaining_host_ms,
+                               bool interruptible = true);
   static X_STATUS SignalAndWait(XObject* signal_object, XObject* wait_object,
                                 uint32_t wait_reason, uint32_t processor_mode,
                                 uint32_t alertable, uint64_t* opt_timeout);
@@ -256,6 +275,10 @@ class XObject {
                                uint32_t wait_type, uint32_t wait_reason,
                                uint32_t processor_mode, uint32_t alertable,
                                uint64_t* opt_timeout);
+  static X_STATUS WaitMultipleWithRemainingMs(
+      uint32_t count, XObject** objects, uint32_t wait_type,
+      uint32_t wait_reason, uint32_t processor_mode, uint32_t alertable,
+      uint64_t remaining_host_ms);
 
   static object_ref<XObject> GetNativeObject(
       KernelState* kernel_state, void* native_ptr,
@@ -270,8 +293,13 @@ class XObject {
   // Priority increment stored by the most recent signal operation
   // (KeSetEvent, KeReleaseSemaphore, etc.).  Read by the waiter on wake
   // to apply a priority boost matching real Xenon scheduler behavior.
-  uint32_t priority_increment() const { return priority_increment_; }
-  void set_priority_increment(uint32_t inc) { priority_increment_ = inc; }
+  // Atomic: a pooled object can be signalled again while a waiter reads it.
+  uint32_t priority_increment() const {
+    return priority_increment_.load(std::memory_order_relaxed);
+  }
+  void set_priority_increment(uint32_t inc) {
+    priority_increment_.store(inc, std::memory_order_relaxed);
+  }
 
  protected:
   bool SaveObject(ByteStream* stream);
@@ -297,13 +325,23 @@ class XObject {
   // front. Call the Enter/Leave wrappers below rather than these directly.
   virtual void CooperativeWaitBegin(XThread* thread) {}
   virtual void CooperativeWaitEnd(XThread* thread) {}
-  // Permit-gated types return their FIFO front - the only waiter that can act
-  // on a signal - so the scheduler wakes just that thread's CPU. Null means
-  // any watcher may proceed (events) and every watcher's CPU is woken.
-  virtual XThread* CooperativeWakeTarget() { return nullptr; }
   virtual bool CooperativeMayAcquire(XThread* thread) { return true; }
 
  public:
+  // Optional fast cooperative poll for objects (XEvent) that elide underlying
+  // OS Event syscalls when zero non-fiber host waiters are waiting.
+  enum class CooperativePollResult : uint8_t {
+    kUseHostWait = 0,
+    kNotSignaled,
+    kAcquired,
+  };
+  virtual CooperativePollResult TryCooperativePoll() {
+    return CooperativePollResult::kUseHostWait;
+  }
+  // Tracks active host (non-fiber) waits / WaitAll calls that require the
+  // underlying OS WaitHandle to be kept synchronized.
+  virtual void BeginHostWait() {}
+  virtual void EndHostWait() {}
   // Bumped by every state change that could satisfy a cooperative waiter, so
   // the scheduler can skip re-polling a parked waiter until it moves.
   uint32_t cooperative_signal_epoch() const {
@@ -312,6 +350,12 @@ class XObject {
   // Bumped by a release-everyone-then-reset transition (a manual-reset pulse),
   // which is gone from the host primitive before any parked fiber re-polls it.
   virtual uint32_t cooperative_pulse_epoch() const { return 0; }
+  // True for objects whose signal satisfies at most one waiter (auto-reset
+  // XEvent), so WakeForSignal avoids thundering-herd wakes.
+  virtual bool wake_single_waiter_on_signal() const { return false; }
+  // Front waiter in the object's cooperative FIFO (if any), so WakeForSignal
+  // wakes the exact waiter CooperativeMayAcquire() permits to acquire.
+  virtual XThread* CooperativePreferredWaiter() const { return nullptr; }
   // Bumps the epoch, then wakes the dispatch threads. Call after the host
   // primitive is signaled, never before.
   void WakeCooperativeWaiters();
@@ -331,6 +375,8 @@ class XObject {
   static void RecordCooperativeSignal(XObject* object);
   // Oldest-first, at most |max| entries.
   static std::vector<SignalRecord> RecentCooperativeSignals(size_t max);
+  // Keeps an object signalled at I/O rates out of the ring above.
+  void set_signal_ring_quiet(bool quiet) { signal_ring_quiet_ = quiet; }
 
   // Registers |thread| as a cooperative waiter on this object and records the
   // registration on the thread, so a terminate that never unwinds the parked
@@ -367,12 +413,14 @@ class XObject {
 
   KernelState* kernel_state_;
 
-  uint32_t priority_increment_ = 0;
+  std::atomic<uint32_t> priority_increment_{0};
 
   std::atomic<uint32_t> cooperative_signal_epoch_{0};
 
   // Host objects are persisted through resets/etc.
   bool host_object_ = false;
+  bool internal_kernel_object_ = false;
+  bool signal_ring_quiet_ = false;
 
  private:
   std::atomic<int32_t> pointer_ref_count_;

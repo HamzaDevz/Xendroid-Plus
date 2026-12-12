@@ -10,12 +10,14 @@
 #ifndef XENIA_CPU_BACKEND_A64_A64_EMITTER_H_
 #define XENIA_CPU_BACKEND_A64_A64_EMITTER_H_
 
+#include <deque>
 #include <functional>
 #include <unordered_map>
 #include <vector>
 
 #include "xenia/base/arena.h"
 #include "xenia/base/vec128.h"
+#include "xenia/cpu/backend/a64/a64_fpcr_tracker.h"
 #include "xenia/cpu/backend/backend.h"
 #include "xenia/cpu/backend/code_cache_base.h"
 #include "xenia/cpu/function.h"
@@ -41,8 +43,6 @@ namespace a64 {
 using namespace arm64;
 class A64Backend;
 class A64CodeCache;
-
-enum class FPCRMode : uint32_t { Unknown, Fpu, Vmx };
 
 // Unfortunately due to the design of xbyak we have to pass this to the ctor.
 class XbyakA64Allocator : public Xbyak_aarch64::Allocator {
@@ -74,9 +74,12 @@ class A64Emitter : public Xbyak_aarch64::CodeGenerator {
 
  public:
   // Reserved: sp, x19 (backend context), x20 (context), x21 (membase)
-  // Scratch: x0-x18 (caller-saved), v0-v3
-  // Available GPRs for register allocator: x22-x28
-  static constexpr int GPR_COUNT = 7;
+  // Scratch: x0-x4, x14-x18 (caller-saved), v0-v3
+  // Available GPRs for register allocator:
+  //   indices 0-6:  x22-x28 (callee-saved, safe across calls)
+  //   indices 7-15: x5-x13  (caller-saved volatile, non-call intervals only)
+  static constexpr int GPR_COUNT = 16;
+  static constexpr uint32_t kVolatileGprMask = 0xFF80u;
   // Available VEC regs: v4-v15, v16-v31
   static constexpr int VEC_COUNT = 28;
   static constexpr size_t kStashOffset = 32;
@@ -110,6 +113,7 @@ class A64Emitter : public Xbyak_aarch64::CodeGenerator {
 
   FunctionDebugInfo* debug_info() const { return debug_info_; }
   size_t stack_size() const { return stack_size_; }
+  size_t tail_code_offset() const { return tail_code_offset_; }
   // Guest start address of the function being emitted.
   uint32_t current_guest_function() const { return current_guest_function_; }
 
@@ -122,17 +126,26 @@ class A64Emitter : public Xbyak_aarch64::CodeGenerator {
   void Call(const hir::Instr* instr, GuestFunction* function);
   void CallIndirect(const hir::Instr* instr, int reg_index);
   void CallExtern(const hir::Instr* instr, const Function* function);
+  bool TryEmitInlineHleSync(const GuestFunction* extern_function,
+                            uint32_t thunk_offset);
   void CallNative(void* fn);
   void CallNativeSafe(void* fn);
-  // Loads the host address for the guest address in w16 into x9.
-  // A direct bl, |direct| without |tail|, takes any entry, and other lookups
-  // only those a branch may take.
+  // Loads the host address for the guest address in w16 into x9. A direct bl,
+  // |direct| without |tail|, takes any entry. Other lookups take Any entries
+  // and check a return site's for a live frame.
   void EmitDynamicCallLookup(bool tail, bool direct = false);
+  // Jumps to the dynamic blr target in x9 on the caller's frame, or falls
+  // through when the records don't allow that.
+  void EmitDropCallingFrame();
   void SetReturnAddress(uint64_t value);
 
   // Backend context register = x19.
   // Points to A64BackendContext (immediately before PPCContext in memory).
   const Xbyak_aarch64::XReg& GetBackendCtxReg() const { return x19; }
+  // Operand for an A64BackendContext field; offset comes from offsetof.
+  Xbyak_aarch64::AdrUimm BackendCtxPtr(size_t offset) const {
+    return Xbyak_aarch64::ptr(x19, static_cast<uint32_t>(offset));
+  }
   // Context register = x20.
   const Xbyak_aarch64::XReg& GetContextReg() const { return x20; }
   // Memory base register = x21.
@@ -146,16 +159,59 @@ class A64Emitter : public Xbyak_aarch64::CodeGenerator {
 
   static void HandleStackpointOverflowError(ppc::PPCContext* context);
 
+  // FPCR mode tracking across blocks and host transitions (edge fc0ed6e81,
+  // 8f2154246, df7d6d95d). Contract: every guest function is entered and left,
+  // and every guest call made, in the scalar (Fpu) mode; the guest-to-host
+  // thunk returns in it too. Within a function the lattice is {Unknown, Fpu,
+  // Vmx} with meet(a, b) = a if a == b else Unknown; a block starts in the
+  // meet of its incoming edges once all of them were emitted (see Emit).
+  FPCRMode fpcr_mode() const { return fpcr_tracker_.mode(); }
+  // After a region that only runs on some paths (a conditional call, a host
+  // call a sequence emits on a conditional path, or TryEmitInlineHleSync
+  // whose uncontended fast-path bypasses GuestToHostThunk), the mode is the
+  // meet of the skipping path and the one the region left.
+  void MergeFpcrModeAfterConditional(FPCRMode skip_path_mode) {
+    fpcr_tracker_.MergeAfterConditional(skip_path_mode);
+  }
+  // After a helper that may wait in host code through the guest-to-host
+  // thunk, which returns in the Fpu mode.
+  void MergeFpcrModeAfterPossibleHostCall() {
+    fpcr_tracker_.MergeAfterPossibleHostCall();
+  }
+  // Only for SET_NJM, which rewrites the VMX FPCR image.
   void ForgetFpcrMode() {
-    if (fpcr_mode_ == FPCRMode::Vmx) {
+    if (fpcr_tracker_.mode() == FPCRMode::Vmx) {
       ChangeFpcrMode(FPCRMode::Fpu);
     }
-    fpcr_mode_ = FPCRMode::Unknown;
+    fpcr_tracker_.set_mode(UntrackedFpcrMode());
+  }
+  // The mode to assume where the tracker cannot follow the paths in, such as
+  // a loop header. Only a function that touches VEC128 ever enters the VMX
+  // mode, so in any other the FPCR holds the Fpu mode throughout.
+  FPCRMode UntrackedFpcrMode() const { return fpcr_tracker_.UntrackedMode(); }
+  // For cold paths whose host call clobbered the mode the tracker still holds.
+  void ReloadFpcrMode(FPCRMode mode) {
+    fpcr_tracker_.set_mode(FPCRMode::Unknown);
+    ChangeFpcrMode(mode);
+  }
+  // Before a guest call, a tail call, a return or the epilog. Unknown may be
+  // Vmx at run time only in a function that touches VEC128.
+  void EnsureFpuFpcrModeForTransition() {
+    if (fpcr_tracker_.mode() != FPCRMode::Fpu) {
+      ChangeFpcrMode(FPCRMode::Fpu);
+    }
   }
   bool ChangeFpcrMode(FPCRMode new_mode, bool already_set = false);
+  // For scalar sequences whose result depends on FPCR (FZ, rounding): fcmp,
+  // fmin/fmax, conversions, rounding, frsqrte. A vector op earlier in the
+  // block, or on a path into it, leaves the VMX mode (FZ, round to nearest),
+  // which would flush a denormal operand or round in the wrong mode (edge
+  // fc0ed6e81). Clobbers w0 when it switches.
+  void LeaveVmxFpcrMode() { ChangeFpcrMode(FPCRMode::Fpu); }
   bool IsFeatureEnabled(uint64_t feature_flag) const {
     return (feature_flags_ & feature_flag) == feature_flag;
   }
+  bool UseLrcpcForTsoLoad(const hir::Instr* instr) const;
 
   Xbyak_aarch64::Label& AddToTail(TailEmitCallback callback,
                                   uint32_t alignment = 0);
@@ -245,6 +301,45 @@ class A64Emitter : public Xbyak_aarch64::CodeGenerator {
     return true;
   }
 
+  // lvx/stvx reach the backend as `and ea, ~0xF` feeding straight into the
+  // vector access, whose ComputeMemoryAddress truncates the address to 32 bits
+  // in w0 anyway. The AND then emits nothing and hands its source register and
+  // mask over; one W-form AND does both (edge 7a5d9713a). Keyed on the AND's
+  // destination register; cleared on read. The access must take it, or Emit
+  // fails the function.
+  void MarkFusedAddressMask(int dest_reg, int src_reg, uint32_t mask) {
+    fused_addr_mask_dest_reg_ = dest_reg;
+    fused_addr_mask_src_reg_ = src_reg;
+    fused_addr_mask_imm_ = mask;
+  }
+  bool HasFusedAddressMask(int dest_reg) const {
+    return dest_reg >= 0 && fused_addr_mask_dest_reg_ == dest_reg;
+  }
+  bool ConsumeFusedAddressMask(int dest_reg, int* out_src_reg,
+                               uint32_t* out_mask) {
+    if (dest_reg < 0 || fused_addr_mask_dest_reg_ != dest_reg) {
+      return false;
+    }
+    *out_src_reg = fused_addr_mask_src_reg_;
+    *out_mask = fused_addr_mask_imm_;
+    fused_addr_mask_dest_reg_ = -1;
+    return true;
+  }
+
+  // A guest call writes its return address twice from the same immediate:
+  // into the host stack slot and into the guest link register. The first
+  // leaves it in x0, and `reader`, the HIR instruction right after it, may
+  // store it from there (edge 6bc0aa54f). Nothing is emitted between two
+  // adjacent sequences of one block; an optional handoff, dropped at block
+  // starts.
+  void MarkX0HoldsConstant(const hir::Instr* reader, uint64_t value) {
+    x0_constant_reader_ = reader;
+    x0_constant_ = value;
+  }
+  bool X0HoldsConstant(const hir::Instr* reader, uint64_t value) const {
+    return reader && reader == x0_constant_reader_ && value == x0_constant_;
+  }
+
   // SOURCE_OFFSET, CONTEXT_BARRIER and NOP emit no code that touches NZCV
   // (here SOURCE_OFFSET only records a source map entry). COMMENT does not
   // pass: it calls TraceString when instruction tracing is on.
@@ -278,6 +373,11 @@ class A64Emitter : public Xbyak_aarch64::CodeGenerator {
   size_t LayOutLocals(hir::HIRBuilder* builder);
   bool Emit(hir::HIRBuilder* builder, size_t stack_size,
             EmitFunctionInfo& func_info);
+  void EmitLoadPinnedSlots(const hir::LoopPromotionRegion& region);
+  void EmitStorePinnedSlots(const hir::LoopPromotionRegion& region,
+                            uint32_t slot_mask);
+  bool TryEmitPinnedContextInstr(const hir::Instr* instr,
+                                 const hir::LoopPromotionRegion& region);
   // Whether a guest function has to be emitted again with long-range branches.
   bool IsNearBranchOutOfRange(const Xbyak_aarch64::Error& e) const;
 
@@ -306,11 +406,43 @@ class A64Emitter : public Xbyak_aarch64::CodeGenerator {
   Arena source_map_arena_;
 
   size_t stack_size_ = 0;
+  size_t tail_code_offset_ = 0;
 
   static const uint32_t gpr_reg_map_[GPR_COUNT];
   static const uint32_t vec_reg_map_[VEC_COUNT];
 
-  std::vector<TailEmitter> tail_code_;
+  struct PendingDirectCall {
+    size_t branch_code_offset = 0;
+    size_t stub_code_offset = SIZE_MAX;
+    uint32_t target_guest_addr = 0;
+    GuestFunction* target_fn = nullptr;
+    bool is_tail = false;
+  };
+  void SetPendingDirectCallStubOffset(size_t index, size_t offset) {
+    if (index < pending_direct_calls_.size()) {
+      pending_direct_calls_[index].stub_code_offset = offset;
+    }
+  }
+
+  struct PendingIndirectCallPic {
+    size_t gate_code_offset = 0;
+    size_t cmp_lo_code_offset = 0;
+    size_t cmp_hi_code_offset = 0;
+    size_t call_op_code_offset = 0;
+    size_t fallback_code_offset = SIZE_MAX;
+    bool is_tail = false;
+  };
+  void SetPendingIndirectCallPicFallbackOffset(size_t index, size_t offset) {
+    if (index < pending_indirect_call_pics_.size()) {
+      pending_indirect_call_pics_[index].fallback_code_offset = offset;
+    }
+  }
+
+  // A deque, so adding a tail doesn't move the labels already handed out
+  // (edge b739f7d0b).
+  std::deque<TailEmitter> tail_code_;
+  std::vector<PendingDirectCall> pending_direct_calls_;
+  std::vector<PendingIndirectCallPic> pending_indirect_call_pics_;
   std::vector<Xbyak_aarch64::Label*> label_cache_;
 
   // v128 constants needing a literal, with labels owned by label_cache_.
@@ -321,18 +453,38 @@ class A64Emitter : public Xbyak_aarch64::CodeGenerator {
   // Map from HIR label IDs to xbyak_aarch64 Labels.
   std::unordered_map<uint32_t, Xbyak_aarch64::Label*> label_map_;
 
-  // The compare-branch handoff between adjacent sequences; see
-  // MarkFusedCompareBranch.
-  void ResetSequenceHandoffs() { fused_cmp_branch_reg_ = -1; }
-  bool sequence_handoff_pending() const { return fused_cmp_branch_reg_ >= 0; }
+  // The compare-branch / address-mask / x0-constant handoffs between adjacent
+  // sequences.
+  void ResetSequenceHandoffs() {
+    fused_cmp_branch_reg_ = -1;
+    fused_addr_mask_dest_reg_ = -1;
+    x0_constant_reader_ = nullptr;
+  }
+  bool sequence_handoff_pending() const {
+    return fused_cmp_branch_reg_ >= 0 || fused_addr_mask_dest_reg_ >= 0;
+  }
   int fused_cmp_branch_reg_ = -1;
   Xbyak_aarch64::Cond fused_cmp_branch_cond_ = Xbyak_aarch64::EQ;
+  // See MarkFusedAddressMask.
+  int fused_addr_mask_dest_reg_ = -1;
+  int fused_addr_mask_src_reg_ = -1;
+  uint32_t fused_addr_mask_imm_ = 0;
+  // See MarkX0HoldsConstant.
+  const hir::Instr* x0_constant_reader_ = nullptr;
+  uint64_t x0_constant_ = 0;
 
-  FPCRMode fpcr_mode_ = FPCRMode::Unknown;
+  A64FpcrTracker fpcr_tracker_;
+  uint32_t BranchTargetBlockIndex(const hir::Instr* instr) const;
+  void ScanFpcrEdges(hir::HIRBuilder* builder);
   bool synchronize_stack_on_next_instruction_ = false;
   // Set per attempt while a guest function is emitted (the helper thunks keep
   // the long-range form).
   bool near_branches_ = false;
+  bool uses_stack_skew_skip_ = false;
+  bool uses_r13_skew_guard_ = false;
+  bool r13_skew_guard_needs_low_bound_ = false;
+  bool uses_stackpoints_ = true;
+  size_t entry_offset_mod_4k_ = 0;
 };
 
 }  // namespace a64

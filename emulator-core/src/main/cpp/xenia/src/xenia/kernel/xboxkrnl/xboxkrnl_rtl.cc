@@ -7,18 +7,30 @@
  ******************************************************************************
  */
 
+#include <algorithm>
 #include <cwctype>
 
 #include "xenia/kernel/xboxkrnl/xboxkrnl_rtl.h"
 
+#include "xenia/base/arm64_simd.h"
 #include "xenia/base/atomic.h"
+#include "xenia/base/cvar.h"
 #include "xenia/base/pe_image.h"
+#include "xenia/cpu/backend/a64/a64_hle_sync_layout.h"
+#include "xenia/kernel/guest_scheduler.h"
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/user_module.h"
 #include "xenia/kernel/util/shim_utils.h"
+#include "xenia/kernel/xboxkrnl/critical_section_spin.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_private.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_threading.h"
 #include "xenia/kernel/xthread.h"
+
+DEFINE_uint32(
+    critical_section_max_spin, 64,
+    "Maximum spin iterations in RtlEnterCriticalSection before blocking (0 "
+    "disables the cap and uses the guest's spin count up to 65280).",
+    "Kernel");
 
 namespace xe {
 namespace kernel {
@@ -296,9 +308,16 @@ void RtlCopyUnicodeString_entry(pointer_t<X_UNICODE_STRING> destination,
   if (length > 0) {
     auto dst_buf = kernel_memory()->TranslateVirtual(destination->pointer);
     auto src_buf = kernel_memory()->TranslateVirtual(source->pointer);
-    std::memcpy(dst_buf, src_buf, length * 2);
+    // Lengths are in bytes, not characters.
+    std::memcpy(dst_buf, src_buf, length);
   }
   destination->length = length;
+  // Like NT, terminate the copy when the destination has room for it.
+  if (destination->pointer && length + 2 <= destination->maximum_length) {
+    auto dst_buf =
+        kernel_memory()->TranslateVirtual<uint16_t*>(destination->pointer);
+    dst_buf[length / 2] = 0;
+  }
 }
 DECLARE_XBOXKRNL_EXPORT1(RtlCopyUnicodeString, kNone, kImplemented);
 
@@ -331,16 +350,20 @@ dword_result_t RtlUnicodeStringToAnsiString_entry(
     destination_ptr->pointer = static_cast<uint32_t>(buffer_ptr);
   } else {
     uint32_t buffer_capacity = destination_ptr->maximum_length;
+    if (!buffer_capacity) {
+      return X_STATUS_BUFFER_OVERFLOW;
+    }
     auto buffer_ptr =
         kernel_memory()->TranslateVirtual(destination_ptr->pointer);
+    size_t copy_length = ansi_str.size();
     if (buffer_capacity < ansi_str.size() + 1) {
       // Too large - we just write what we can.
       result = X_STATUS_BUFFER_OVERFLOW;
-      memcpy(buffer_ptr, ansi_str.data(), buffer_capacity - 1);
-    } else {
-      memcpy(buffer_ptr, ansi_str.data(), ansi_str.size() + 1);
+      copy_length = buffer_capacity - 1;
     }
-    buffer_ptr[buffer_capacity - 1] = 0;  // \0
+    std::copy_n(ansi_str.data(), copy_length, buffer_ptr);
+    buffer_ptr[copy_length] = 0;  // \0
+    destination_ptr->length = static_cast<uint16_t>(copy_length);
   }
   return result;
 }
@@ -541,6 +564,12 @@ struct X_RTL_CRITICAL_SECTION {
 };
 #pragma pack(pop)
 static_assert_size(X_RTL_CRITICAL_SECTION, 28);
+static_assert(offsetof(X_RTL_CRITICAL_SECTION, lock_count) ==
+              cpu::backend::a64::kRtlCsLockCountOffset);
+static_assert(offsetof(X_RTL_CRITICAL_SECTION, recursion_count) ==
+              cpu::backend::a64::kRtlCsRecursionCountOffset);
+static_assert(offsetof(X_RTL_CRITICAL_SECTION, owning_thread) ==
+              cpu::backend::a64::kRtlCsOwningThreadOffset);
 
 void xeRtlInitializeCriticalSection(X_RTL_CRITICAL_SECTION* cs,
                                     uint32_t cs_ptr) {
@@ -599,28 +628,59 @@ void RtlEnterCriticalSection_entry(pointer_t<X_RTL_CRITICAL_SECTION> cs) {
     return;
   }
   CriticalSectionPrefetchW(&cs->lock_count);
-  uint32_t cur_thread = XThread::GetCurrentThread()->guest_object();
-  uint32_t spin_count = cs->header.absolute * 256;
+  XThread* current_thread = XThread::GetCurrentThread();
+  uint32_t cur_thread = current_thread->guest_object();
+  uint32_t spin_count = ComputeCriticalSectionSpinLimit(
+      uint32_t(cs->header.absolute) * 256u, cvars::critical_section_max_spin);
 
-  if (cs->owning_thread == cur_thread) {
+  const uint32_t owner_thread = cs->owning_thread;
+  if (owner_thread == cur_thread) {
     // We already own the lock.
     xe::atomic_inc(&cs->lock_count);
     cs->recursion_count++;
     return;
   }
 
+  // Avoid burning spin iterations when the owning fiber is scheduled/parked on
+  // the same GuestScheduler dispatch CPU and cannot run until we yield/block.
+  if (spin_count > 0 && owner_thread != 0 && GuestScheduler::enabled()) {
+    if (XThread* self = XThread::GetCurrentFiberThread()) {
+      if ((owner_thread & 0x3u) == 0 &&
+          self->memory()->LookupHeap(owner_thread) != nullptr) {
+        auto* owner_kthread =
+            self->memory()->TranslateVirtual<X_KTHREAD*>(owner_thread);
+        auto* self_kthread = self->guest_object<X_KTHREAD>();
+        auto* scheduler = self->kernel_state()->guest_scheduler();
+        if (ShouldZeroCriticalSectionSpinForCoresidentOwner(
+                true, true, scheduler->DispatchCpuOf(owner_kthread->current_cpu),
+                scheduler->DispatchCpuOf(self_kthread->current_cpu))) {
+          spin_count = 0;
+        }
+      }
+    }
+  }
+
   // Spin loop
   while (spin_count--) {
-    if (xe::atomic_cas(-1, 0, &cs->lock_count)) {
+    if (xe::atomic_load_relaxed(&cs->lock_count) == -1 &&
+        xe::atomic_cas(-1, 0, &cs->lock_count)) {
       // Acquired.
       cs->owning_thread = cur_thread;
       cs->recursion_count = 1;
       return;
     }
+    PauseCriticalSectionSpin();
   }
 
   if (xe::atomic_inc(&cs->lock_count) != 0) {
     // Create a full waiter.
+    XThread* self = XThread::GetCurrentFiberThread();
+    XThread::ScopedCheckpointYield yield_scope(
+        self, XThread::CheckpointYieldKind::kRtlEnterCriticalSection,
+        XThread::CheckpointWaitReturnKind::kVoid);
+    if (self) {
+      self->checkpoint_yield().aux_ptr_1 = cs.guest_address();
+    }
     xeKeWaitForSingleObject(reinterpret_cast<void*>(cs.host_address()), 8, 0, 0,
                             nullptr);
   }
@@ -631,6 +691,27 @@ void RtlEnterCriticalSection_entry(pointer_t<X_RTL_CRITICAL_SECTION> cs) {
 }
 DECLARE_XBOXKRNL_EXPORT2(RtlEnterCriticalSection, kNone, kImplemented,
                          kHighFrequency);
+
+void xeRtlCompleteCriticalSectionWait(uint32_t cs_guest_ptr,
+                                      uint32_t object_handle,
+                                      cpu::ppc::PPCContext* ctx) {
+  auto* cs = ctx->TranslateVirtual<X_RTL_CRITICAL_SECTION*>(cs_guest_ptr);
+  object_ref<XObject> obj;
+  if (object_handle) {
+    obj = ctx->kernel_state->object_table()->LookupObject<XObject>(
+        object_handle);
+  }
+  if (!obj) {
+    obj = XObject::GetNativeObject<XObject>(ctx->kernel_state, cs);
+  }
+  if (obj) {
+    obj->Wait(8, 0, 0, nullptr);
+  }
+  uint32_t cur_thread = XThread::GetCurrentThread()->guest_object();
+  assert_true(cs->owning_thread == 0);
+  cs->owning_thread = cur_thread;
+  cs->recursion_count = 1;
+}
 
 dword_result_t RtlTryEnterCriticalSection_entry(
     pointer_t<X_RTL_CRITICAL_SECTION> cs) {
@@ -694,6 +775,15 @@ void RtlLeaveCriticalSection_entry(pointer_t<X_RTL_CRITICAL_SECTION> cs) {
 }
 DECLARE_XBOXKRNL_EXPORT2(RtlLeaveCriticalSection, kNone, kImplemented,
                          kHighFrequency);
+
+void xeRtlLeaveCriticalSectionWakeTrampoline(cpu::ppc::PPCContext* ctx) {
+  const uint32_t cs_guest = static_cast<uint32_t>(ctx->r[3]);
+  if (!cs_guest) {
+    return;
+  }
+  auto* cs = ctx->TranslateVirtual<X_RTL_CRITICAL_SECTION*>(cs_guest);
+  xeKeSetEvent(reinterpret_cast<X_KEVENT*>(cs), 1, 0);
+}
 
 struct X_TIME_FIELDS {
   xe::be<uint16_t> year;
@@ -759,71 +849,14 @@ dword_result_t RtlTimeFieldsToTime_entry(
 }
 DECLARE_XBOXKRNL_EXPORT1(RtlTimeFieldsToTime, kNone, kImplemented);
 
-static uint32_t crc32_table[256] = {
-    0x00000000u, 0x77073096u, 0xEE0E612Cu, 0x990951BAu, 0x076DC419u,
-    0x706AF48Fu, 0xE963A535u, 0x9E6495A3u, 0x0EDB8832u, 0x79DCB8A4u,
-    0xE0D5E91Eu, 0x97D2D988u, 0x09B64C2Bu, 0x7EB17CBDu, 0xE7B82D07u,
-    0x90BF1D91u, 0x1DB71064u, 0x6AB020F2u, 0xF3B97148u, 0x84BE41DEu,
-    0x1ADAD47Du, 0x6DDDE4EBu, 0xF4D4B551u, 0x83D385C7u, 0x136C9856u,
-    0x646BA8C0u, 0xFD62F97Au, 0x8A65C9ECu, 0x14015C4Fu, 0x63066CD9u,
-    0xFA0F3D63u, 0x8D080DF5u, 0x3B6E20C8u, 0x4C69105Eu, 0xD56041E4u,
-    0xA2677172u, 0x3C03E4D1u, 0x4B04D447u, 0xD20D85FDu, 0xA50AB56Bu,
-    0x35B5A8FAu, 0x42B2986Cu, 0xDBBBC9D6u, 0xACBCF940u, 0x32D86CE3u,
-    0x45DF5C75u, 0xDCD60DCFu, 0xABD13D59u, 0x26D930ACu, 0x51DE003Au,
-    0xC8D75180u, 0xBFD06116u, 0x21B4F4B5u, 0x56B3C423u, 0xCFBA9599u,
-    0xB8BDA50Fu, 0x2802B89Eu, 0x5F058808u, 0xC60CD9B2u, 0xB10BE924u,
-    0x2F6F7C87u, 0x58684C11u, 0xC1611DABu, 0xB6662D3Du, 0x76DC4190u,
-    0x01DB7106u, 0x98D220BCu, 0xEFD5102Au, 0x71B18589u, 0x06B6B51Fu,
-    0x9FBFE4A5u, 0xE8B8D433u, 0x7807C9A2u, 0x0F00F934u, 0x9609A88Eu,
-    0xE10E9818u, 0x7F6A0DBBu, 0x086D3D2Du, 0x91646C97u, 0xE6635C01u,
-    0x6B6B51F4u, 0x1C6C6162u, 0x856530D8u, 0xF262004Eu, 0x6C0695EDu,
-    0x1B01A57Bu, 0x8208F4C1u, 0xF50FC457u, 0x65B0D9C6u, 0x12B7E950u,
-    0x8BBEB8EAu, 0xFCB9887Cu, 0x62DD1DDFu, 0x15DA2D49u, 0x8CD37CF3u,
-    0xFBD44C65u, 0x4DB26158u, 0x3AB551CEu, 0xA3BC0074u, 0xD4BB30E2u,
-    0x4ADFA541u, 0x3DD895D7u, 0xA4D1C46Du, 0xD3D6F4FBu, 0x4369E96Au,
-    0x346ED9FCu, 0xAD678846u, 0xDA60B8D0u, 0x44042D73u, 0x33031DE5u,
-    0xAA0A4C5Fu, 0xDD0D7CC9u, 0x5005713Cu, 0x270241AAu, 0xBE0B1010u,
-    0xC90C2086u, 0x5768B525u, 0x206F85B3u, 0xB966D409u, 0xCE61E49Fu,
-    0x5EDEF90Eu, 0x29D9C998u, 0xB0D09822u, 0xC7D7A8B4u, 0x59B33D17u,
-    0x2EB40D81u, 0xB7BD5C3Bu, 0xC0BA6CADu, 0xEDB88320u, 0x9ABFB3B6u,
-    0x03B6E20Cu, 0x74B1D29Au, 0xEAD54739u, 0x9DD277AFu, 0x04DB2615u,
-    0x73DC1683u, 0xE3630B12u, 0x94643B84u, 0x0D6D6A3Eu, 0x7A6A5AA8u,
-    0xE40ECF0Bu, 0x9309FF9Du, 0x0A00AE27u, 0x7D079EB1u, 0xF00F9344u,
-    0x8708A3D2u, 0x1E01F268u, 0x6906C2FEu, 0xF762575Du, 0x806567CBu,
-    0x196C3671u, 0x6E6B06E7u, 0xFED41B76u, 0x89D32BE0u, 0x10DA7A5Au,
-    0x67DD4ACCu, 0xF9B9DF6Fu, 0x8EBEEFF9u, 0x17B7BE43u, 0x60B08ED5u,
-    0xD6D6A3E8u, 0xA1D1937Eu, 0x38D8C2C4u, 0x4FDFF252u, 0xD1BB67F1u,
-    0xA6BC5767u, 0x3FB506DDu, 0x48B2364Bu, 0xD80D2BDAu, 0xAF0A1B4Cu,
-    0x36034AF6u, 0x41047A60u, 0xDF60EFC3u, 0xA867DF55u, 0x316E8EEFu,
-    0x4669BE79u, 0xCB61B38Cu, 0xBC66831Au, 0x256FD2A0u, 0x5268E236u,
-    0xCC0C7795u, 0xBB0B4703u, 0x220216B9u, 0x5505262Fu, 0xC5BA3BBEu,
-    0xB2BD0B28u, 0x2BB45A92u, 0x5CB36A04u, 0xC2D7FFA7u, 0xB5D0CF31u,
-    0x2CD99E8Bu, 0x5BDEAE1Du, 0x9B64C2B0u, 0xEC63F226u, 0x756AA39Cu,
-    0x026D930Au, 0x9C0906A9u, 0xEB0E363Fu, 0x72076785u, 0x05005713u,
-    0x95BF4A82u, 0xE2B87A14u, 0x7BB12BAEu, 0x0CB61B38u, 0x92D28E9Bu,
-    0xE5D5BE0Du, 0x7CDCEFB7u, 0x0BDBDF21u, 0x86D3D2D4u, 0xF1D4E242u,
-    0x68DDB3F8u, 0x1FDA836Eu, 0x81BE16CDu, 0xF6B9265Bu, 0x6FB077E1u,
-    0x18B74777u, 0x88085AE6u, 0xFF0F6A70u, 0x66063BCAu, 0x11010B5Cu,
-    0x8F659EFFu, 0xF862AE69u, 0x616BFFD3u, 0x166CCF45u, 0xA00AE278u,
-    0xD70DD2EEu, 0x4E048354u, 0x3903B3C2u, 0xA7672661u, 0xD06016F7u,
-    0x4969474Du, 0x3E6E77DBu, 0xAED16A4Au, 0xD9D65ADCu, 0x40DF0B66u,
-    0x37D83BF0u, 0xA9BCAE53u, 0xDEBB9EC5u, 0x47B2CF7Fu, 0x30B5FFE9u,
-    0xBDBDF21Cu, 0xCABAC28Au, 0x53B39330u, 0x24B4A3A6u, 0xBAD03605u,
-    0xCDD70693u, 0x54DE5729u, 0x23D967BFu, 0xB3667A2Eu, 0xC4614AB8u,
-    0x5D681B02u, 0x2A6F2B94u, 0xB40BBE37u, 0xC30C8EA1u, 0x5A05DF1Bu,
-    0x2D02EF8Du,
-};
-
+// Standard CRC-32 (IEEE, reflected 0xEDB88320), using runtime-detected ARMv8
+// CRC32 instructions when available and table fallback otherwise.
 dword_result_t RtlComputeCrc32_entry(dword_t seed, lpvoid_t buffer,
                                      dword_t length) {
   if (!length) {
     return seed.value();
   }
-  uint32_t hash = ~seed;
-  for (uint32_t i = 0; i < length; ++i) {
-    hash = crc32_table[buffer[i] ^ (hash & 0xFF)] ^ (hash >> 8);
-  }
-  return ~hash;
+  return xe::arm64::Crc32Ieee(seed, buffer.as<const uint8_t*>(), length);
 }
 DECLARE_XBOXKRNL_EXPORT1(RtlComputeCrc32, kNone, kImplemented);
 
@@ -848,24 +881,114 @@ static void RtlRip_entry(const ppc_context_t& ctx) {
 }
 DECLARE_XBOXKRNL_EXPORT1(RtlRip, kNone, kImportant);
 
+void xeRtlGetStackLimits(PPCContext* context, uint32_t* out_end,
+                         uint32_t* out_base) {
+  auto kpcr = context->TranslateVirtualGPR<X_KPCR*>(context->r[13]);
+  if (kpcr->use_alternative_stack) {
+    *out_base = kpcr->alt_stack_base_ptr;
+    *out_end = kpcr->alt_stack_end_ptr;
+  } else {
+    *out_base = kpcr->stack_base_ptr;
+    *out_end = kpcr->stack_end_ptr;
+  }
+}
+
 void RtlGetStackLimits_entry(lpdword_t out_end, lpdword_t out_base,
                              const ppc_context_t& ctx) {
-  auto kpcr = ctx->TranslateVirtualGPR<X_KPCR*>(ctx->r[13]);
-
   uint32_t stack_base;
   uint32_t stack_end;
-
-  if (kpcr->use_alternative_stack) {
-    stack_base = kpcr->alt_stack_base_ptr;
-    stack_end = kpcr->alt_stack_end_ptr;
-  } else {
-    stack_base = kpcr->stack_base_ptr;
-    stack_end = kpcr->stack_end_ptr;
-  }
+  xeRtlGetStackLimits(ctx, &stack_end, &stack_base);
   *out_base = stack_base;
   *out_end = stack_end;
 }
 DECLARE_XBOXKRNL_EXPORT1(RtlGetStackLimits, kNone, kImplemented);
+
+// The kernel's RtlCaptureContext is a system call and reports the iar after its
+// sc, where an unwinder finds no function entry and steps out to lr. The
+// caller's import thunk has no function entry either, so it stands in.
+static uint32_t CapturedContextIar(uint32_t lr) {
+  if (auto module = kernel_state()->GetUserModuleForAddress(lr)) {
+    for (const auto& library : *module->xex_module()->import_libraries()) {
+      if (library.name != "xboxkrnl") {
+        continue;
+      }
+      for (const auto& import : library.imports) {
+        if (import.ordinal == ordinals::RtlCaptureContext &&
+            import.thunk_address) {
+          return import.thunk_address;
+        }
+      }
+    }
+  }
+  return lr;
+}
+
+void StoreContextRecord(uint8_t* p, const PPCContext* ctx, uint32_t iar,
+                        uint32_t lr) {
+  xe::store_and_swap<uint32_t>(p + kContextFlags,
+                               kContextControl | kContextFloatingPoint |
+                                   kContextInteger | kContextVector);
+  xe::store_and_swap<uint32_t>(p + kContextMsr,
+                               static_cast<uint32_t>(ctx->msr));
+  xe::store_and_swap<uint32_t>(p + kContextIar, iar);
+  xe::store_and_swap<uint32_t>(p + kContextLr, lr);
+  xe::store_and_swap<uint64_t>(p + kContextCtr, ctx->ctr);
+  for (size_t i = 0; i < 32; ++i) {
+    xe::store_and_swap<uint64_t>(p + kContextGpr + i * 8, ctx->r[i]);
+  }
+  xe::store_and_swap<uint32_t>(p + kContextCr,
+                               static_cast<uint32_t>(ctx->cr()));
+  xe::store_and_swap<uint32_t>(p + kContextXer, ctx->xer());
+  xe::store_and_swap<uint64_t>(p + kContextFpscr, ctx->fpscr.value);
+  for (size_t i = 0; i < 32; ++i) {
+    xe::store_and_swap<double>(p + kContextFpr + i * 8, ctx->f[i]);
+  }
+  xe::store_and_swap<uint32_t>(p + kContextUserModeControl, 0);
+  for (size_t i = 0; i < 4; ++i) {
+    xe::store_and_swap<uint32_t>(p + kContextVscr + i * 4,
+                                 ctx->vscr_vec.u32[i]);
+  }
+  for (size_t i = 0; i < 128; ++i) {
+    for (size_t j = 0; j < 4; ++j) {
+      xe::store_and_swap<uint32_t>(p + kContextVr + i * 16 + j * 4,
+                                   ctx->v[i].u32[j]);
+    }
+  }
+}
+
+uint32_t LoadContextRecord(const uint8_t* p, PPCContext* ctx) {
+  ctx->lr = xe::load_and_swap<uint32_t>(p + kContextLr);
+  ctx->ctr = xe::load_and_swap<uint64_t>(p + kContextCtr);
+  for (size_t i = 0; i < 32; ++i) {
+    ctx->r[i] = xe::load_and_swap<uint64_t>(p + kContextGpr + i * 8);
+  }
+  ctx->set_cr(xe::load_and_swap<uint32_t>(p + kContextCr));
+  ctx->set_xer(xe::load_and_swap<uint32_t>(p + kContextXer));
+  ctx->fpscr.value = xe::load_and_swap<uint64_t>(p + kContextFpscr);
+  for (size_t i = 0; i < 32; ++i) {
+    ctx->f[i] = xe::load_and_swap<double>(p + kContextFpr + i * 8);
+  }
+  for (size_t i = 0; i < 4; ++i) {
+    ctx->vscr_vec.u32[i] =
+        xe::load_and_swap<uint32_t>(p + kContextVscr + i * 4);
+  }
+  for (size_t i = 0; i < 128; ++i) {
+    for (size_t j = 0; j < 4; ++j) {
+      ctx->v[i].u32[j] =
+          xe::load_and_swap<uint32_t>(p + kContextVr + i * 16 + j * 4);
+    }
+  }
+  return xe::load_and_swap<uint32_t>(p + kContextIar);
+}
+
+// The import thunk leaves the caller's registers in the guest context.
+void RtlCaptureContext_entry(lpvoid_t context_record,
+                             const ppc_context_t& ctx) {
+  const uint32_t lr = static_cast<uint32_t>(ctx->lr);
+  StoreContextRecord(context_record.as<uint8_t*>(), ctx, CapturedContextIar(lr),
+                     lr);
+}
+DECLARE_XBOXKRNL_EXPORT1(RtlCaptureContext, kNone, kImplemented);
 
 }  // namespace xboxkrnl
 }  // namespace kernel

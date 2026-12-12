@@ -464,6 +464,7 @@ target_include_directories(imgui PUBLIC imgui PRIVATE stb)
 # ==============================================================================
 add_library(mbedtls STATIC
   mbedtls/library/aes.c
+  mbedtls/library/aesce.c
   mbedtls/library/bignum.c
   mbedtls/library/bignum_core.c
   mbedtls/library/constant_time.c
@@ -475,6 +476,7 @@ add_library(mbedtls STATIC
   mbedtls/library/sha1.c
   mbedtls/library/sha256.c
   mbedtls/library/sha512.c
+  mbedtls-xenia/sha1_armv8.c
 )
 target_include_directories(mbedtls PUBLIC mbedtls/include mbedtls-xenia)
 target_compile_definitions(mbedtls PUBLIC
@@ -559,6 +561,15 @@ add_library(xxhash STATIC
   xxhash/xxhash.c
 )
 target_include_directories(xxhash PUBLIC xxhash)
+
+# ==============================================================================
+# lz4 (BSD-2-Clause, v1.10.0)
+# ==============================================================================
+add_library(lz4 STATIC
+  lz4/lz4.c
+  lz4/lz4.h
+)
+target_include_directories(lz4 PUBLIC lz4)
 
 # ==============================================================================
 # zstd

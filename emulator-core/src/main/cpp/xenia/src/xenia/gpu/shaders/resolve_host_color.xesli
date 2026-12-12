@@ -13,6 +13,19 @@
 #include "endian.xesli"
 #include "resolve.xesli"
 
+// XE_RESOLVE_HOST_COLOR_SOURCE_2X2: a 4x surface kept as a 1x image of twice
+// the width and height (vulkan_msaa_4x_as_2x2, samples as pixels). The 4x
+// addressing below works in EDRAM sample coordinates, which are that image's
+// texel coordinates, so the samples are fetched as texels.
+#ifndef XE_RESOLVE_HOST_COLOR_SOURCE_2X2
+  #define XE_RESOLVE_HOST_COLOR_SOURCE_2X2 0
+#endif
+#if XE_RESOLVE_HOST_COLOR_MSAA_SAMPLES == 1 || XE_RESOLVE_HOST_COLOR_SOURCE_2X2
+  #define XE_RESOLVE_HOST_COLOR_SOURCE_SINGLE 1
+#else
+  #define XE_RESOLVE_HOST_COLOR_SOURCE_SINGLE 0
+#endif
+
 #if XE_RESOLVE_HOST_COLOR_SOURCE_UINT
   #if SHADING_LANGUAGE_GLSL_XE
     #define texture_2d_host_color_uint_xe utexture2D
@@ -52,6 +65,10 @@ const_buffer_end_xe(xe_resolve_host_color)
 // A 4x MSAA source stored with 2 samples per pixel (msaa_4x_as_2x): guest
 // sample s is host sample (s >> 1) ^ 1.
 #define XE_RESOLVE_HOST_COLOR_FLAG_SOURCE_HOST_2X (1u << 1u)
+// Owning RT is k_8_8_8_8_GAMMA stored linear in R16G16B16A16_UNORM while the
+// resolve re-aliases it as k_8_8_8_8: encode RGB with PWL gamma before 8-bit
+// packing (alpha stays linear), matching DumpRenderTargets bit-for-bit.
+#define XE_RESOLVE_HOST_COLOR_FLAG_SOURCE_GAMMA_UNORM16 (1u << 2u)
 
 #include "resolve_host_texture.xesli"
 
@@ -73,7 +90,7 @@ const_buffer_end_xe(xe_resolve_host_color)
 #endif
 
 #if XE_RESOLVE_HOST_COLOR_SOURCE_UINT
-  #if XE_RESOLVE_HOST_COLOR_MSAA_SAMPLES == 1
+  #if XE_RESOLVE_HOST_COLOR_SOURCE_SINGLE
     #define XE_RESOLVE_HOST_COLOR_SOURCE_TEXTURE_DECLARE                 \
         texture_xe(texture_2d_host_color_uint_xe,                        \
                    xe_resolve_host_color_source, 2, 0, t0,   \
@@ -85,7 +102,7 @@ const_buffer_end_xe(xe_resolve_host_color)
                    space0, texture(0))
   #endif
 #else
-  #if XE_RESOLVE_HOST_COLOR_MSAA_SAMPLES == 1
+  #if XE_RESOLVE_HOST_COLOR_SOURCE_SINGLE
     #define XE_RESOLVE_HOST_COLOR_SOURCE_TEXTURE_DECLARE                 \
         texture_xe(texture_2d_xe, xe_resolve_host_color_source, 2,   \
                    0, t0, space0, texture(0))
@@ -106,13 +123,13 @@ const_buffer_end_xe(xe_resolve_host_color)
 
 #if SHADING_LANGUAGE_MSL_XE
   #if XE_RESOLVE_HOST_COLOR_SOURCE_UINT
-    #if XE_RESOLVE_HOST_COLOR_MSAA_SAMPLES == 1
+    #if XE_RESOLVE_HOST_COLOR_SOURCE_SINGLE
       #define param_texture_xe(name) texture2d<uint> name
     #else
       #define param_texture_xe(name) texture2d_ms<uint> name
     #endif
   #else
-    #if XE_RESOLVE_HOST_COLOR_MSAA_SAMPLES == 1
+    #if XE_RESOLVE_HOST_COLOR_SOURCE_SINGLE
       #define param_texture_xe(name) texture2d<float> name
     #else
       #define param_texture_xe(name) texture2d_ms<float> name
@@ -257,7 +274,7 @@ uint4_xe XeResolveHostColorFetchUint(
       resolve_info, source_sample
       pass_next_after_const_buffer_xe
       pass_const_buffer_xe(xe_resolve_host_color));
-  #if XE_RESOLVE_HOST_COLOR_MSAA_SAMPLES == 1
+  #if XE_RESOLVE_HOST_COLOR_SOURCE_SINGLE
     return texel_fetch_2d_xe(xe_resolve_host_color_source,
                              int2_xe(source_texel), 0);
   #elif XE_RESOLVE_HOST_COLOR_MSAA_SAMPLES == 2
@@ -290,7 +307,7 @@ float4_xe XeResolveHostColorFetchFloat(
       resolve_info, source_sample
       pass_next_after_const_buffer_xe
       pass_const_buffer_xe(xe_resolve_host_color));
-  #if XE_RESOLVE_HOST_COLOR_MSAA_SAMPLES == 1
+  #if XE_RESOLVE_HOST_COLOR_SOURCE_SINGLE
     return texel_fetch_2d_xe(xe_resolve_host_color_source,
                              int2_xe(source_texel), 0);
   #elif XE_RESOLVE_HOST_COLOR_MSAA_SAMPLES == 2
@@ -448,14 +465,20 @@ uint XeResolveHostColorFetchPacked32(
             pass_texture_xe(xe_resolve_host_color_source)),
         resolve_info.edram_format);
   #else
-    return XeResolveHostColorPack32Float(
-        XeResolveHostColorFetchFloat(
-            resolve_info, source_sample
-            pass_next_after_const_buffer_xe
-            pass_const_buffer_xe(xe_resolve_host_color)
-            pass_next_after_texture_xe
-            pass_texture_xe(xe_resolve_host_color_source)),
-        resolve_info.edram_format);
+    float4_xe fetched = XeResolveHostColorFetchFloat(
+        resolve_info, source_sample
+        pass_next_after_const_buffer_xe
+        pass_const_buffer_xe(xe_resolve_host_color)
+        pass_next_after_texture_xe
+        pass_texture_xe(xe_resolve_host_color_source));
+    #ifndef XE_RESOLVE_HOST_COLOR_FULL_7E3_TO_2_10_10_10
+    dont_flatten_xe
+    if ((constant_xe(xe_resolve_host_color, xe_resolve_host_color_flags) &
+         XE_RESOLVE_HOST_COLOR_FLAG_SOURCE_GAMMA_UNORM16) != 0u) {
+      fetched.rgb = XeLinearToPWLGamma3(fetched.rgb);
+    }
+    #endif
+    return XeResolveHostColorPack32Float(fetched, resolve_info.edram_format);
   #endif
 }
 
@@ -629,8 +652,8 @@ void XeResolveHostColorFullLoad8RedSamples(
     param_next_after_texture_xe
     param_texture_xe(xe_resolve_host_color_source)) {
   // D3D maps A8 to k_8 with LOW_BLUE, selecting alpha (see
-  // XeResolveUnpack32bpp8ScalarSamples). k_8_A and k_8_B are still unknown, so
-  // they keep the red/blue swap.
+  // XeResolveUnpack32bpp8ScalarSamples). GetResolveInfo hands k_8_A and k_8_B
+  // over as k_8, so they select alpha the same way.
   bool source_alpha =
       resolve_info.dest_swap && resolve_info.dest_format == kXenosFormat_8;
   bool source_blue = resolve_info.dest_swap && !source_alpha;
@@ -1146,6 +1169,21 @@ void XeResolveHostColorFullMain(
                        packed_01, packed_23);
     XeResolveHostColorApplyHalfPixelOffset64(resolve_info, pixel_index,
                                              packed_01, packed_23);
+    #if XE_RESOLVE_HOST_TEXTURE
+      #if !XE_RESOLVE_HOST_TEXTURE_64BPP
+        #error 64bpp full color resolves into textures require XE_RESOLVE_HOST_TEXTURE_64BPP.
+      #endif
+      XeResolveHostTextureStore4_64bpp(
+          int2_xe(int(constant_xe(xe_resolve_host_color,
+                                  xe_resolve_host_color_texture_origin_x)),
+                  int(constant_xe(xe_resolve_host_color,
+                                  xe_resolve_host_color_texture_origin_y))),
+          pixel_index, packed_01, packed_23);
+      if ((constant_xe(xe_resolve_host_color, xe_resolve_host_color_flags) &
+           XE_RESOLVE_HOST_COLOR_FLAG_TEXTURE_ONLY) != 0u) {
+        return;
+      }
+    #endif
     uint dest_address = XeResolveDestPixelAddress(resolve_info, pixel_index,
                                                   3u);
     byte_buffer_align16_store16_xe(
@@ -1185,6 +1223,30 @@ void XeResolveHostColorFullMain(
 }
 
 #else
+
+#if XE_RESOLVE_HOST_COLOR_BPP != 64 && !XE_RESOLVE_HOST_COLOR_SOURCE_UINT
+uint XeResolveHostColorFastFetchPacked32Float(
+    XeResolveInfo resolve_info, uint2_xe source_sample
+    param_next_after_const_buffer_xe
+    param_const_buffer_xe(xe_resolve_host_color)
+    param_next_after_texture_xe
+    param_texture_xe(xe_resolve_host_color_source)) {
+  float4_xe fetched = XeResolveHostColorFetchFloat(
+      resolve_info, source_sample
+      pass_next_after_const_buffer_xe
+      pass_const_buffer_xe(xe_resolve_host_color)
+      pass_next_after_texture_xe
+      pass_texture_xe(xe_resolve_host_color_source));
+  #ifndef XE_RESOLVE_HOST_COLOR_EDRAM_FORMAT
+  dont_flatten_xe
+  if ((constant_xe(xe_resolve_host_color, xe_resolve_host_color_flags) &
+       XE_RESOLVE_HOST_COLOR_FLAG_SOURCE_GAMMA_UNORM16) != 0u) {
+    fetched.rgb = XeLinearToPWLGamma3(fetched.rgb);
+  }
+  #endif
+  return XeResolveHostColorPack32Float(fetched, resolve_info.edram_format);
+}
+#endif
 
 void XeResolveHostColorMain(
     uint2_xe thread_index
@@ -1303,6 +1365,21 @@ void XeResolveHostColorMain(
     XeResolveHostColorApplyHalfPixelOffset64(resolve_info, pixel_index,
                                              pixels_01, pixels_23);
     XeResolveSwap4PixelsRedBlue64bpp(resolve_info, pixels_01, pixels_23);
+    #if XE_RESOLVE_HOST_TEXTURE
+      #if !XE_RESOLVE_HOST_TEXTURE_64BPP
+        #error 64bpp fast color resolves into textures require XE_RESOLVE_HOST_TEXTURE_64BPP.
+      #endif
+      XeResolveHostTextureStore4_64bpp(
+          int2_xe(int(constant_xe(xe_resolve_host_color,
+                                  xe_resolve_host_color_texture_origin_x)),
+                  int(constant_xe(xe_resolve_host_color,
+                                  xe_resolve_host_color_texture_origin_y))),
+          pixel_index, pixels_01, pixels_23);
+      if ((constant_xe(xe_resolve_host_color, xe_resolve_host_color_flags) &
+           XE_RESOLVE_HOST_COLOR_FLAG_TEXTURE_ONLY) != 0u) {
+        return;
+      }
+    #endif
     uint dest_address = XeResolveDestPixelAddress(resolve_info, pixel_index,
                                                   3u);
     byte_buffer_align16_store16_xe(
@@ -1401,89 +1478,65 @@ void XeResolveHostColorMain(
           resolve_info.edram_format);
       #endif
     #else
-      pixels_0123.x = XeResolveHostColorPack32Float(
-          XeResolveHostColorFetchFloat(
-              resolve_info,
-              XeResolveHostColorSourceSampleForLane(resolve_info, pixel_index,
-                                                    0u)
-              pass_next_after_const_buffer_xe
-              pass_const_buffer_xe(xe_resolve_host_color)
-              pass_next_after_texture_xe
-              pass_texture_xe(xe_resolve_host_color_source)),
-          resolve_info.edram_format);
-      pixels_0123.y = XeResolveHostColorPack32Float(
-          XeResolveHostColorFetchFloat(
-              resolve_info,
-              XeResolveHostColorSourceSampleForLane(resolve_info, pixel_index,
-                                                    1u)
-              pass_next_after_const_buffer_xe
-              pass_const_buffer_xe(xe_resolve_host_color)
-              pass_next_after_texture_xe
-              pass_texture_xe(xe_resolve_host_color_source)),
-          resolve_info.edram_format);
-      pixels_0123.z = XeResolveHostColorPack32Float(
-          XeResolveHostColorFetchFloat(
-              resolve_info,
-              XeResolveHostColorSourceSampleForLane(resolve_info, pixel_index,
-                                                    2u)
-              pass_next_after_const_buffer_xe
-              pass_const_buffer_xe(xe_resolve_host_color)
-              pass_next_after_texture_xe
-              pass_texture_xe(xe_resolve_host_color_source)),
-          resolve_info.edram_format);
-      pixels_0123.w = XeResolveHostColorPack32Float(
-          XeResolveHostColorFetchFloat(
-              resolve_info,
-              XeResolveHostColorSourceSampleForLane(resolve_info, pixel_index,
-                                                    3u)
-              pass_next_after_const_buffer_xe
-              pass_const_buffer_xe(xe_resolve_host_color)
-              pass_next_after_texture_xe
-              pass_texture_xe(xe_resolve_host_color_source)),
-          resolve_info.edram_format);
+      pixels_0123.x = XeResolveHostColorFastFetchPacked32Float(
+          resolve_info,
+          XeResolveHostColorSourceSampleForLane(resolve_info, pixel_index, 0u)
+          pass_next_after_const_buffer_xe
+          pass_const_buffer_xe(xe_resolve_host_color)
+          pass_next_after_texture_xe
+          pass_texture_xe(xe_resolve_host_color_source));
+      pixels_0123.y = XeResolveHostColorFastFetchPacked32Float(
+          resolve_info,
+          XeResolveHostColorSourceSampleForLane(resolve_info, pixel_index, 1u)
+          pass_next_after_const_buffer_xe
+          pass_const_buffer_xe(xe_resolve_host_color)
+          pass_next_after_texture_xe
+          pass_texture_xe(xe_resolve_host_color_source));
+      pixels_0123.z = XeResolveHostColorFastFetchPacked32Float(
+          resolve_info,
+          XeResolveHostColorSourceSampleForLane(resolve_info, pixel_index, 2u)
+          pass_next_after_const_buffer_xe
+          pass_const_buffer_xe(xe_resolve_host_color)
+          pass_next_after_texture_xe
+          pass_texture_xe(xe_resolve_host_color_source));
+      pixels_0123.w = XeResolveHostColorFastFetchPacked32Float(
+          resolve_info,
+          XeResolveHostColorSourceSampleForLane(resolve_info, pixel_index, 3u)
+          pass_next_after_const_buffer_xe
+          pass_const_buffer_xe(xe_resolve_host_color)
+          pass_next_after_texture_xe
+          pass_texture_xe(xe_resolve_host_color_source));
       #ifdef XE_RESOLVE_HOST_4PX
       pixels_4567 = uint4_xe(0u, 0u, 0u, 0u);
       #else
-      pixels_4567.x = XeResolveHostColorPack32Float(
-          XeResolveHostColorFetchFloat(
-              resolve_info,
-              XeResolveHostColorSourceSampleForLane(resolve_info, pixel_index,
-                                                    4u)
-              pass_next_after_const_buffer_xe
-              pass_const_buffer_xe(xe_resolve_host_color)
-              pass_next_after_texture_xe
-              pass_texture_xe(xe_resolve_host_color_source)),
-          resolve_info.edram_format);
-      pixels_4567.y = XeResolveHostColorPack32Float(
-          XeResolveHostColorFetchFloat(
-              resolve_info,
-              XeResolveHostColorSourceSampleForLane(resolve_info, pixel_index,
-                                                    5u)
-              pass_next_after_const_buffer_xe
-              pass_const_buffer_xe(xe_resolve_host_color)
-              pass_next_after_texture_xe
-              pass_texture_xe(xe_resolve_host_color_source)),
-          resolve_info.edram_format);
-      pixels_4567.z = XeResolveHostColorPack32Float(
-          XeResolveHostColorFetchFloat(
-              resolve_info,
-              XeResolveHostColorSourceSampleForLane(resolve_info, pixel_index,
-                                                    6u)
-              pass_next_after_const_buffer_xe
-              pass_const_buffer_xe(xe_resolve_host_color)
-              pass_next_after_texture_xe
-              pass_texture_xe(xe_resolve_host_color_source)),
-          resolve_info.edram_format);
-      pixels_4567.w = XeResolveHostColorPack32Float(
-          XeResolveHostColorFetchFloat(
-              resolve_info,
-              XeResolveHostColorSourceSampleForLane(resolve_info, pixel_index,
-                                                    7u)
-              pass_next_after_const_buffer_xe
-              pass_const_buffer_xe(xe_resolve_host_color)
-              pass_next_after_texture_xe
-              pass_texture_xe(xe_resolve_host_color_source)),
-          resolve_info.edram_format);
+      pixels_4567.x = XeResolveHostColorFastFetchPacked32Float(
+          resolve_info,
+          XeResolveHostColorSourceSampleForLane(resolve_info, pixel_index, 4u)
+          pass_next_after_const_buffer_xe
+          pass_const_buffer_xe(xe_resolve_host_color)
+          pass_next_after_texture_xe
+          pass_texture_xe(xe_resolve_host_color_source));
+      pixels_4567.y = XeResolveHostColorFastFetchPacked32Float(
+          resolve_info,
+          XeResolveHostColorSourceSampleForLane(resolve_info, pixel_index, 5u)
+          pass_next_after_const_buffer_xe
+          pass_const_buffer_xe(xe_resolve_host_color)
+          pass_next_after_texture_xe
+          pass_texture_xe(xe_resolve_host_color_source));
+      pixels_4567.z = XeResolveHostColorFastFetchPacked32Float(
+          resolve_info,
+          XeResolveHostColorSourceSampleForLane(resolve_info, pixel_index, 6u)
+          pass_next_after_const_buffer_xe
+          pass_const_buffer_xe(xe_resolve_host_color)
+          pass_next_after_texture_xe
+          pass_texture_xe(xe_resolve_host_color_source));
+      pixels_4567.w = XeResolveHostColorFastFetchPacked32Float(
+          resolve_info,
+          XeResolveHostColorSourceSampleForLane(resolve_info, pixel_index, 7u)
+          pass_next_after_const_buffer_xe
+          pass_const_buffer_xe(xe_resolve_host_color)
+          pass_next_after_texture_xe
+          pass_texture_xe(xe_resolve_host_color_source));
       #endif
     #endif
     XeResolveHostColorApplyHalfPixelOffset32(resolve_info, pixel_index,

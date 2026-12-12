@@ -9,10 +9,19 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstring>
+#include <limits>
+#include <map>
+#include <mutex>
+#include <random>
+#include <set>
+#include <thread>
+#include <vector>
 
 #include "xenia/base/logging.h"
 #include "xenia/kernel/guest_scheduler.h"
 #include "xenia/kernel/kernel_state.h"
+#include "xenia/kernel/systemlink.h"
 #include "xenia/kernel/util/shim_utils.h"
 #include "xenia/kernel/xam/xam_module.h"
 #include "xenia/kernel/xam/xam_private.h"
@@ -24,11 +33,12 @@
 #include "xenia/xbox.h"
 
 DEFINE_bool(network_enabled, true,
-            "Let titles open host sockets. The XNet address and session layer "
-            "is stubbed, so guest traffic cannot reach a peer, but titles that "
-            "do not check for socket creation failure crash outright when this "
-            "is off. Turn it off only for titles that block indefinitely on a "
-            "socket that never answers.",
+            "Let titles open host sockets. Without system link (systemlink) "
+            "the XNet address and session layer is stubbed, so guest traffic "
+            "cannot reach a peer, but titles that do not check for socket "
+            "creation failure crash outright when this is off. Turn it off "
+            "only for titles that block indefinitely on a socket that never "
+            "answers.",
             "Kernel");
 
 #ifdef XE_PLATFORM_WIN32
@@ -67,6 +77,42 @@ typedef struct {
   uint8_t abEnet[6];             // Ethernet MAC address
   uint8_t abOnline[20];          // Online identification
 } XNADDR;
+
+// A session's key id. Its first byte says what kind: system link when the top
+// three bits are clear (XNetXnKidIsSystemLink).
+struct XNKID {
+  uint8_t ab[8];
+};
+static_assert_size(XNKID, 8);
+
+struct XNKEY {
+  uint8_t ab[16];
+};
+static_assert_size(XNKEY, 16);
+
+// System link (xenia/kernel/systemlink.h): a console's XNADDR carries its
+// real address, so its IN_ADDR is that address, and the XNADDRs titles hand
+// XNetXnAddrToInAddr are kept to answer XNetInAddrToXnAddr.
+namespace {
+std::mutex xnaddr_mutex;
+std::map<uint32_t, XNADDR> xnaddrs;  // by IPv4 address, host order
+XNKID registered_key = {};
+bool key_registered = false;
+uint16_t systemlink_port = 3074;
+
+// XNetQosLookup results not yet released, which their probes may still fill.
+std::mutex qos_mutex;
+std::set<uint32_t> qos_lookups;
+
+void RandomBytes(uint8_t* out, size_t count) {
+  std::random_device rnd;
+  std::mt19937_64 gen(rnd());
+  std::uniform_int_distribution<int> dist(0,
+                                          std::numeric_limits<uint8_t>::max());
+  std::generate(out, out + count,
+                [&]() { return static_cast<uint8_t>(dist(gen)); });
+}
+}  // namespace
 
 struct XNDNS {
   xe::be<int32_t> status;
@@ -181,21 +227,20 @@ struct XNetStartupParams {
   uint8_t cfgQosSrvMaxSimultaneousResponses;
   uint8_t cfgQosPairWaitTimeInSeconds;
 };
-static_assert_size(XNetStartupParams, 0xD);
-
-XNetStartupParams xnet_startup_params = {0};
+static_assert_size(XNetStartupParams, kStartupParamsSize);
 
 dword_result_t NetDll_XNetStartup_entry(dword_t caller,
                                         pointer_t<XNetStartupParams> params) {
   XELOGI("NetDll_XNetStartup: caller={}, params={:08X}", caller.value(),
          params.guest_address());
 
-  if (params) {
-    assert_true(params->cfgSizeOfStruct == sizeof(XNetStartupParams));
-    std::memcpy(&xnet_startup_params, params, sizeof(XNetStartupParams));
-  }
-
   auto xam = kernel_state()->GetKernelModule<XamModule>("xam.xex");
+  std::span<const uint8_t> given;
+  if (params) {
+    given = {reinterpret_cast<const uint8_t*>(params.host_address()),
+             sizeof(XNetStartupParams)};
+  }
+  xam->StartXNet(false, given);
 
   /*
   if (!xam->xnet()) {
@@ -223,6 +268,7 @@ DECLARE_XAM_EXPORT1(NetDll_XNetStartupEx, kNetworking, kImplemented);
 
 dword_result_t NetDll_XNetCleanup_entry(dword_t caller, lpvoid_t params) {
   auto xam = kernel_state()->GetKernelModule<XamModule>("xam.xex");
+  xam->CleanupXNet(false);
   // auto xnet = xam->xnet();
   // xam->set_xnet(nullptr);
 
@@ -238,13 +284,18 @@ dword_result_t NetDll_XNetGetOpt_entry(dword_t one, dword_t option_id,
                                        lpdword_t buffer_size) {
   assert_true(one == 1);
   switch (option_id) {
-    case 1:
+    case 1: {
       if (*buffer_size < sizeof(XNetStartupParams)) {
         *buffer_size = sizeof(XNetStartupParams);
         return uint32_t(X_WSAError::X_WSAEMSGSIZE);
       }
-      std::memcpy(buffer_ptr, &xnet_startup_params, sizeof(XNetStartupParams));
+      const auto params = kernel_state()
+                              ->GetKernelModule<XamModule>("xam.xex")
+                              ->xnet_startup_params();
+      std::memcpy(buffer_ptr, params.data(), params.size());
+      *buffer_size = sizeof(XNetStartupParams);
       return 0;
+    }
     default:
       XELOGE("NetDll_XNetGetOpt: option {} unimplemented",
              static_cast<uint32_t>(option_id));
@@ -278,6 +329,8 @@ dword_result_t NetDll_WSAStartup_entry(dword_t caller, word_t version,
   // TODO(benvanik): abstraction layer needed.
   XELOGI("NetDll_WSAStartup: version={:04X}, data_ptr={:08X}", version.value(),
          data_ptr.guest_address());
+
+  kernel_state()->GetKernelModule<XamModule>("xam.xex")->StartXNet(true, {});
 
   int ret = 0;
 
@@ -328,7 +381,8 @@ dword_result_t NetDll_WSAStartupEx_entry(dword_t caller, word_t version,
 DECLARE_XAM_EXPORT1(NetDll_WSAStartupEx, kNetworking, kImplemented);
 
 dword_result_t NetDll_WSACleanup_entry(dword_t caller) {
-  // This does nothing. Xenia needs WSA running.
+  // Host WSA keeps running, Xenia needs it.
+  kernel_state()->GetKernelModule<XamModule>("xam.xex")->CleanupXNet(true);
   return 0;
 }
 DECLARE_XAM_EXPORT1(NetDll_WSACleanup, kNetworking, kImplemented);
@@ -394,9 +448,22 @@ dword_result_t NetDll_WSASendTo_entry(
     combined_buffer_offset += buffers[i].len;
   }
 
-  N_XSOCKADDR_IN native_to(to_ptr);
-  socket->SendTo(combined_buffer_mem.data(), combined_buffer_size, flags,
-                 &native_to, to_len);
+  // A NULL destination sends to the connected peer.
+  N_XSOCKADDR_IN native_to;
+  N_XSOCKADDR_IN* to = nullptr;
+  if (to_ptr) {
+    native_to = *to_ptr;
+    to = &native_to;
+  }
+  int ret = socket->SendTo(combined_buffer_mem.data(), combined_buffer_size,
+                           flags, to, to_len);
+  if (ret == -1) {
+    XThread::SetLastError(socket->GetLastWSAError());
+    return -1;
+  }
+  if (num_bytes_sent) {
+    *num_bytes_sent = static_cast<uint32_t>(ret);
+  }
 
   // TODO: Instantly complete overlapped
 
@@ -436,7 +503,7 @@ DECLARE_XAM_EXPORT2(NetDll_WSAWaitForMultipleEvents, kNetworking, kImplemented,
                     kBlocking);
 
 dword_result_t NetDll_WSACreateEvent_entry() {
-  XEvent* ev = new XEvent(kernel_state());
+  auto ev = object_ref<XEvent>(new XEvent(kernel_state()));
   ev->Initialize(true, false);
   return ev->handle();
 }
@@ -498,8 +565,45 @@ struct XnAddrStatus {
   static constexpr uint32_t XNET_GET_XNADDR_TROUBLESHOOT = 0x00008000;
 };
 
+// A console's machine id, by which titles tell the consoles in a party apart:
+// with system link, made from its Ethernet address (its own on each device),
+// under the 0xFA prefix real machine ids have.
+static uint64_t MachineIdFromEnet(const uint8_t enet[6]) {
+  uint64_t id = 0xFA00ull << 48;
+  for (int i = 0; i < 6; i++) {
+    id |= uint64_t(enet[i]) << (8 * (5 - i));
+  }
+  return id;
+}
+
 dword_result_t NetDll_XNetGetTitleXnAddr_entry(dword_t caller,
                                                pointer_t<XNADDR> addr_ptr) {
+  if (systemlink::Enabled()) {
+    // This console as the others on the network reach it.
+    const uint32_t local = systemlink::LocalAddress();
+    addr_ptr.Zero();
+    if (!local) {
+      // No network yet (Wi-Fi off): what a console without a cable says.
+      return XnAddrStatus::XNET_GET_XNADDR_ETHERNET;
+    }
+    addr_ptr->ina.s_addr = htonl(local);
+    systemlink::MacAddress(addr_ptr->abEnet);
+    // abOnline, the console's identity (SGADDR): its address, a security
+    // parameter index, its machine id and its platform, a 360 (some titles
+    // join only their own). Its own on each console: titles tell consoles
+    // apart, themselves included, by it.
+    uint8_t* online = addr_ptr->abOnline;
+    xe::store_and_swap<uint32_t>(online + 0, local);
+    xe::store_and_swap<uint32_t>(
+        online + 4, uint32_t(MachineIdFromEnet(addr_ptr->abEnet) * 2654435761u));
+    xe::store_and_swap<uint64_t>(online + 8,
+                                 MachineIdFromEnet(addr_ptr->abEnet));
+    online[16] = 1;
+    return XnAddrStatus::XNET_GET_XNADDR_DHCP |
+           XnAddrStatus::XNET_GET_XNADDR_GATEWAY |
+           XnAddrStatus::XNET_GET_XNADDR_DNS;
+  }
+
   // Just return a loopback address atm.
   addr_ptr->ina.s_addr = htonl(INADDR_LOOPBACK);
   addr_ptr->inaOnline.s_addr = 0;
@@ -535,11 +639,32 @@ DECLARE_XAM_EXPORT1(NetDll_XNetGetDebugXnAddr, kNetworking, kStub);
 
 dword_result_t NetDll_XNetXnAddrToMachineId_entry(dword_t caller,
                                                   pointer_t<XNADDR> addr_ptr,
-                                                  lpdword_t id_ptr) {
-  // Tell the caller we're not signed in to live (non-zero ret)
-  return 1;
+                                                  lpqword_t id_ptr) {
+  if (!systemlink::Enabled()) {
+    // Tell the caller we're not signed in to live (non-zero ret)
+    return 1;
+  }
+  if (!addr_ptr || !id_ptr) {
+    return uint32_t(X_WSAError::X_WSAEINVAL);
+  }
+  *id_ptr = MachineIdFromEnet(addr_ptr->abEnet);
+  return 0;
 }
-DECLARE_XAM_EXPORT1(NetDll_XNetXnAddrToMachineId, kNetworking, kStub);
+DECLARE_XAM_EXPORT1(NetDll_XNetXnAddrToMachineId, kNetworking, kImplemented);
+
+dword_result_t XNetLogonGetMachineID_entry(lpqword_t id_ptr) {
+  if (!systemlink::Enabled()) {
+    return X_E_FAIL;
+  }
+  if (!id_ptr) {
+    return X_E_INVALIDARG;
+  }
+  uint8_t mac[6];
+  systemlink::MacAddress(mac);
+  *id_ptr = MachineIdFromEnet(mac);
+  return X_E_SUCCESS;
+}
+DECLARE_XAM_EXPORT1(XNetLogonGetMachineID, kNetworking, kImplemented);
 
 dword_result_t XNetLogonGetTitleID_entry(dword_t caller, lpvoid_t params) {
   return kernel_state()->title_id();
@@ -563,29 +688,122 @@ DECLARE_XAM_EXPORT1(NetDll_XNetInAddrToString, kNetworking, kImplemented);
 
 // This converts a XNet address to an IN_ADDR. The IN_ADDR is used for
 // subsequent socket calls (like a handle to a XNet address)
+// With system link the IN_ADDR is the console's real address, which the
+// title then sends to and connects to like any other.
 dword_result_t NetDll_XNetXnAddrToInAddr_entry(dword_t caller,
                                                pointer_t<XNADDR> xn_addr,
-                                               lpvoid_t xid, lpvoid_t in_addr) {
-  return 1;
+                                               pointer_t<XNKID> xid,
+                                               lpdword_t in_addr) {
+  if (!systemlink::Enabled()) {
+    return 1;
+  }
+  if (!xn_addr || !in_addr) {
+    return uint32_t(X_WSAError::X_WSAEINVAL);
+  }
+  const uint32_t address = ntohl(xn_addr->ina.s_addr);
+  if (!address) {
+    XELOGW("System link: title asked the IN_ADDR of an XNADDR without one");
+    return uint32_t(X_WSAError::X_WSAEINVAL);
+  }
+  uint8_t mac[6];
+  systemlink::MacAddress(mac);
+  if (!std::memcmp(mac, xn_addr->abEnet, 6) &&
+      address != systemlink::LocalAddress()) {
+    // Two devices with one identity: each drops the other's frames as its
+    // own on a real network. Here it only confuses the title's peer lists.
+    XELOGW(
+        "System link: the console at {}.{}.{}.{} has this one's Ethernet "
+        "address; give each device its own (systemlink_mac)",
+        address >> 24, (address >> 16) & 0xFF, (address >> 8) & 0xFF,
+        address & 0xFF);
+  }
+  {
+    std::lock_guard<std::mutex> lock(xnaddr_mutex);
+    if (!xnaddrs.count(address)) {
+      XELOGI("System link: title resolved the XNADDR of {}",
+             systemlink::Describe(address));
+    }
+    xnaddrs[address] = *xn_addr;
+  }
+  // The guest's IN_ADDR is in network order, as XNADDR's.
+  *in_addr = address;
+  return 0;
 }
-DECLARE_XAM_EXPORT1(NetDll_XNetXnAddrToInAddr, kNetworking, kStub);
+DECLARE_XAM_EXPORT1(NetDll_XNetXnAddrToInAddr, kNetworking, kImplemented);
 
-// Does the reverse of the above.
-// FIXME: Arguments may not be correct.
-dword_result_t NetDll_XNetInAddrToXnAddr_entry(dword_t caller, lpvoid_t in_addr,
+// Does the reverse of the above: INT XNetInAddrToXnAddr(IN_ADDR ina,
+// XNADDR* pxna, XNKID* pxnkid), the IN_ADDR by value.
+dword_result_t NetDll_XNetInAddrToXnAddr_entry(dword_t caller, dword_t in_addr,
                                                pointer_t<XNADDR> xn_addr,
-                                               lpvoid_t xid) {
-  return 1;
+                                               pointer_t<XNKID> xid) {
+  if (!systemlink::Enabled()) {
+    return 1;
+  }
+  const uint32_t address = in_addr;
+  if (xn_addr) {
+    std::lock_guard<std::mutex> lock(xnaddr_mutex);
+    const auto known = xnaddrs.find(address);
+    if (known != xnaddrs.end()) {
+      *xn_addr = known->second;
+    } else {
+      xn_addr.Zero();
+      xn_addr->ina.s_addr = htonl(address);
+      if (address == systemlink::LocalAddress()) {
+        systemlink::MacAddress(xn_addr->abEnet);
+      }
+    }
+  }
+  if (xid) {
+    std::lock_guard<std::mutex> lock(xnaddr_mutex);
+    *xid = registered_key;
+  }
+  return 0;
 }
-DECLARE_XAM_EXPORT1(NetDll_XNetInAddrToXnAddr, kNetworking, kStub);
+DECLARE_XAM_EXPORT1(NetDll_XNetInAddrToXnAddr, kNetworking, kImplemented);
+
+dword_result_t NetDll_XNetUnregisterInAddr_entry(dword_t caller,
+                                                 dword_t in_addr) {
+  return 0;
+}
+DECLARE_XAM_EXPORT1(NetDll_XNetUnregisterInAddr, kNetworking, kImplemented);
+
+// The security association a real console negotiates first: none here, the
+// address is reachable as it is.
+dword_result_t NetDll_XNetConnect_entry(dword_t caller, dword_t in_addr) {
+  return 0;
+}
+DECLARE_XAM_EXPORT1(NetDll_XNetConnect, kNetworking, kImplemented);
+
+dword_result_t NetDll_XNetGetConnectStatus_entry(dword_t caller,
+                                                 dword_t in_addr) {
+  constexpr uint32_t XNET_CONNECT_STATUS_IDLE = 0;
+  constexpr uint32_t XNET_CONNECT_STATUS_CONNECTED = 2;
+  return systemlink::Enabled() ? XNET_CONNECT_STATUS_CONNECTED
+                               : XNET_CONNECT_STATUS_IDLE;
+}
+DECLARE_XAM_EXPORT1(NetDll_XNetGetConnectStatus, kNetworking, kImplemented);
 
 // https://www.google.com/patents/WO2008112448A1?cl=en
 // Reserves a port for use by system link
 dword_result_t NetDll_XNetSetSystemLinkPort_entry(dword_t caller,
                                                   dword_t port) {
-  return 1;
+  if (!systemlink::Enabled()) {
+    return 1;
+  }
+  // Big-endian in the guest's word, as the port it is.
+  systemlink_port = static_cast<uint16_t>(port);
+  return 0;
 }
-DECLARE_XAM_EXPORT1(NetDll_XNetSetSystemLinkPort, kNetworking, kStub);
+DECLARE_XAM_EXPORT1(NetDll_XNetSetSystemLinkPort, kNetworking, kImplemented);
+
+dword_result_t NetDll_XNetGetSystemLinkPort_entry(dword_t caller,
+                                                  lpword_t port) {
+  if (port) {
+    *port = systemlink_port;
+  }
+  return 0;
+}
+DECLARE_XAM_EXPORT1(NetDll_XNetGetSystemLinkPort, kNetworking, kImplemented);
 
 // https://github.com/ILOVEPIE/Cxbx-Reloaded/blob/master/src/CxbxKrnl/EmuXOnline.h#L39
 struct XEthernetStatus {
@@ -597,9 +815,25 @@ struct XEthernetStatus {
 };
 
 dword_result_t NetDll_XNetGetEthernetLinkStatus_entry(dword_t caller) {
+  // Titles offer system link only with a cable in.
+  if (systemlink::Enabled() && systemlink::LocalAddress()) {
+    return XEthernetStatus::XNET_ETHERNET_LINK_ACTIVE |
+           XEthernetStatus::XNET_ETHERNET_LINK_100MBPS |
+           XEthernetStatus::XNET_ETHERNET_LINK_FULL_DUPLEX;
+  }
   return 0;
 }
-DECLARE_XAM_EXPORT1(NetDll_XNetGetEthernetLinkStatus, kNetworking, kStub);
+DECLARE_XAM_EXPORT1(NetDll_XNetGetEthernetLinkStatus, kNetworking,
+                    kSketchy);
+
+// No System Link broadcast ever reaches a title here, so none is from another
+// version.
+dword_result_t NetDll_XNetGetBroadcastVersionStatus_entry(dword_t caller,
+                                                          dword_t reset) {
+  return 0;
+}
+DECLARE_XAM_EXPORT1(NetDll_XNetGetBroadcastVersionStatus, kNetworking,
+                    kImplemented);
 
 dword_result_t NetDll_XNetDnsLookup_entry(dword_t caller, lpstring_t host,
                                           dword_t event_handle,
@@ -656,17 +890,167 @@ dword_result_t NetDll_XNetQosRelease_entry(dword_t caller,
   if (!qos) {
     return X_STATUS_INVALID_PARAMETER;
   }
+  // A lookup still probing finds it gone and leaves it be.
+  std::lock_guard<std::mutex> lock(qos_mutex);
+  qos_lookups.erase(qos.guest_address());
   kernel_memory()->SystemHeapFree(qos.guest_address());
   return 0;
 }
 DECLARE_XAM_EXPORT1(NetDll_XNetQosRelease, kNetworking, kStub);
 
-dword_result_t NetDll_XNetQosListen_entry(dword_t caller, lpvoid_t id,
+// A system link host publishes its session here, for the QoS probes the
+// others send before joining it (systemlink::QosProbe).
+dword_result_t NetDll_XNetQosListen_entry(dword_t caller, pointer_t<XNKID> id,
                                           lpvoid_t data, dword_t data_size,
-                                          dword_t r7, dword_t flags) {
-  return X_ERROR_FUNCTION_FAILED;
+                                          dword_t bits_per_sec, dword_t flags) {
+  constexpr uint32_t XNET_QOS_LISTEN_ENABLE = 0x01;
+  constexpr uint32_t XNET_QOS_LISTEN_DISABLE = 0x02;
+  constexpr uint32_t XNET_QOS_LISTEN_SET_DATA = 0x04;
+  constexpr uint32_t XNET_QOS_LISTEN_RELEASE = 0x10;
+  if (!systemlink::Enabled()) {
+    return X_ERROR_FUNCTION_FAILED;
+  }
+  if (!id) {
+    return uint32_t(X_WSAError::X_WSAEINVAL);
+  }
+  XELOGI("System link: title publishes session {:02X}{:02X}.. for QoS, "
+         "flags {:02X}, {} bytes",
+         id->ab[0], id->ab[1], uint32_t(flags), uint32_t(data_size));
+  if (flags & XNET_QOS_LISTEN_RELEASE) {
+    systemlink::QosRelease(id->ab);
+    return 0;
+  }
+  if (flags & XNET_QOS_LISTEN_SET_DATA) {
+    systemlink::QosSetData(id->ab, data ? data.as<const uint8_t*>() : nullptr,
+                           data ? uint32_t(data_size) : 0u);
+  }
+  if (flags & (XNET_QOS_LISTEN_ENABLE | XNET_QOS_LISTEN_DISABLE)) {
+    systemlink::QosSetEnabled(id->ab, (flags & XNET_QOS_LISTEN_ENABLE) != 0);
+  }
+  return 0;
 }
-DECLARE_XAM_EXPORT1(NetDll_XNetQosListen, kNetworking, kStub);
+DECLARE_XAM_EXPORT1(NetDll_XNetQosListen, kNetworking, kImplemented);
+
+// INT XNetQosLookup(UINT cxna, const XNADDR* apxna[], const XNKID* apxnkid[],
+// const XNKEY* apxnkey[], UINT cina, const IN_ADDR aina[],
+// const DWORD adwServiceId[], UINT cProbes, DWORD dwBitsPerSec, DWORD dwFlags,
+// WSAEVENT hEvent, XNQOS** ppxnqos): the consoles by XNADDR are probed in the
+// background, each answer filled in as it comes; servers by IN_ADDR (Xbox
+// Live's) never answer.
+dword_result_t NetDll_XNetQosLookup_entry(
+    dword_t caller, dword_t num_xnaddrs, lpdword_t xnaddrs_ptr,
+    lpdword_t xnkids_ptr, lpdword_t xnkeys_ptr, dword_t num_ins,
+    lpdword_t ins_ptr, lpdword_t service_ids_ptr, dword_t probes,
+    dword_t bits_per_sec, dword_t flags, dword_t event_handle,
+    lpdword_t pqos) {
+  constexpr uint8_t XNET_XNQOSINFO_COMPLETE = 0x01;
+  constexpr uint8_t XNET_XNQOSINFO_TARGET_CONTACTED = 0x02;
+  constexpr uint8_t XNET_XNQOSINFO_TARGET_DISABLED = 0x04;
+  constexpr uint8_t XNET_XNQOSINFO_DATA_RECEIVED = 0x08;
+  constexpr uint32_t kDataMax = 1024;
+  // What a LAN measures; titles only compare it against their minimum.
+  constexpr uint32_t kBitsPerSec = 100000000;
+
+  if (!pqos) {
+    return uint32_t(X_WSAError::X_WSAEINVAL);
+  }
+  const bool probing = systemlink::Enabled() && xnaddrs_ptr && xnkids_ptr;
+  const uint32_t consoles = probing ? uint32_t(num_xnaddrs) : 0;
+  const uint32_t count = uint32_t(num_xnaddrs) + uint32_t(num_ins);
+  const uint32_t infos = std::max(count, 1u);
+  const uint32_t data_at = 8 + infos * sizeof(XNQOSINFO);
+  const uint32_t size = data_at + count * kDataMax;
+
+  const uint32_t qos_guest = kernel_memory()->SystemHeapAlloc(size);
+  if (!qos_guest) {
+    return uint32_t(X_WSAError::X_WSAEFAULT);
+  }
+  kernel_memory()->Zero(qos_guest, size);
+  auto qos = kernel_memory()->TranslateVirtual<XNQOS*>(qos_guest);
+  qos->count = count;
+  qos->count_pending = consoles;
+  for (uint32_t i = 0; i < count; i++) {
+    XNQOSINFO& info = qos->info[i];
+    info.data_ptr = qos_guest + data_at + i * kDataMax;
+    if (i >= consoles) {
+      info.flags = XNET_XNQOSINFO_COMPLETE;
+    }
+  }
+
+  object_ref<XEvent> ev;
+  if (event_handle) {
+    ev = kernel_state()->object_table()->LookupObject<XEvent>(event_handle);
+  }
+  {
+    std::lock_guard<std::mutex> lock(qos_mutex);
+    qos_lookups.insert(qos_guest);
+  }
+  *pqos = qos_guest;
+  if (!consoles) {
+    if (ev) {
+      ev->Set(0, false);
+    }
+    return 0;
+  }
+
+  XELOGI("System link: title asked QoS of {} consoles, {} servers, {} probes",
+         consoles, uint32_t(num_ins), uint32_t(probes));
+  for (uint32_t i = 0; i < consoles; i++) {
+    // Copied now: the title's arrays need not outlive the call.
+    const uint32_t xnaddr_guest = xnaddrs_ptr[i];
+    const uint32_t xnkid_guest = xnkids_ptr[i];
+    if (!xnaddr_guest || !xnkid_guest) {
+      std::lock_guard<std::mutex> lock(qos_mutex);
+      qos->info[i].flags = XNET_XNQOSINFO_COMPLETE;
+      qos->count_pending = qos->count_pending - 1;
+      if (!qos->count_pending && ev) {
+        ev->Set(0, false);
+      }
+      continue;
+    }
+    const uint32_t address = ntohl(
+        kernel_memory()->TranslateVirtual<XNADDR*>(xnaddr_guest)->ina.s_addr);
+    XNKID kid = *kernel_memory()->TranslateVirtual<XNKID*>(xnkid_guest);
+    std::thread([=]() {
+      const auto result = systemlink::QosProbe(address, kid.ab, probes);
+      std::lock_guard<std::mutex> lock(qos_mutex);
+      if (!qos_lookups.count(qos_guest)) {
+        return;  // released meanwhile
+      }
+      auto qos = kernel_memory()->TranslateVirtual<XNQOS*>(qos_guest);
+      XNQOSINFO& info = qos->info[i];
+      uint8_t info_flags = XNET_XNQOSINFO_COMPLETE;
+      if (result.contacted) {
+        info_flags |= XNET_XNQOSINFO_TARGET_CONTACTED;
+        if (result.disabled) {
+          info_flags |= XNET_XNQOSINFO_TARGET_DISABLED;
+        }
+        if (!result.data.empty()) {
+          info_flags |= XNET_XNQOSINFO_DATA_RECEIVED;
+          const uint32_t len =
+              std::min<uint32_t>(uint32_t(result.data.size()), kDataMax);
+          std::memcpy(kernel_memory()->TranslateVirtual(info.data_ptr),
+                      result.data.data(), len);
+          info.data_len = static_cast<uint16_t>(len);
+        }
+        info.rtt_min_in_msecs = result.rtt_min_ms;
+        info.rtt_med_in_msecs = result.rtt_med_ms;
+        info.up_bits_per_sec = kBitsPerSec;
+        info.down_bits_per_sec = kBitsPerSec;
+      }
+      info.probes_xmit = result.probes_sent;
+      info.probes_recv = result.probes_received;
+      info.flags = info_flags;
+      const uint32_t pending = qos->count_pending - 1;
+      qos->count_pending = pending;
+      if (!pending && ev) {
+        ev->Set(0, false);
+      }
+    }).detach();
+  }
+  return 0;
+}
+DECLARE_XAM_EXPORT1(NetDll_XNetQosLookup, kNetworking, kImplemented);
 
 dword_result_t NetDll_inet_addr_entry(lpstring_t addr_ptr) {
   if (!addr_ptr) {
@@ -696,13 +1080,13 @@ dword_result_t NetDll_socket_entry(dword_t caller, dword_t af, dword_t type,
     return -1;
   }
 
-  XSocket* socket = new XSocket(kernel_state());
+  auto socket = object_ref<XSocket>(new XSocket(kernel_state()));
   X_STATUS result = socket->Initialize(XSocket::AddressFamily((uint32_t)af),
                                        XSocket::Type((uint32_t)type),
                                        XSocket::Protocol((uint32_t)protocol));
 
   if (XFAILED(result)) {
-    socket->Release();
+    socket->ReleaseHandle();
 
     XThread::SetLastError(socket->GetLastWSAError());
     XELOGE("NetDll_socket: failed with error {:08X}",
@@ -722,8 +1106,6 @@ dword_result_t NetDll_closesocket_entry(dword_t caller, dword_t socket_handle) {
     return -1;
   }
 
-  // TODO: Absolutely delete this object. It is no longer valid after calling
-  // closesocket.
   socket->Close();
   socket->ReleaseHandle();
   return 0;
@@ -760,6 +1142,10 @@ dword_result_t NetDll_setsockopt_entry(dword_t caller, dword_t socket_handle,
     return -1;
   }
 
+  if (!optval_ptr) {
+    XThread::SetLastError(uint32_t(X_WSAError::X_WSAEFAULT));
+    return -1;
+  }
   X_STATUS status = socket->SetOption(level, optname, optval_ptr, optlen);
   if (XFAILED(status)) {
     XThread::SetLastError(socket->GetLastWSAError());
@@ -1016,13 +1402,18 @@ struct host_set {
   }
 };
 
-int_result_t NetDll_select_entry(dword_t caller, dword_t nfds,
-                                 pointer_t<x_fd_set> readfds,
-                                 pointer_t<x_fd_set> writefds,
-                                 pointer_t<x_fd_set> exceptfds,
-                                 lpvoid_t timeout_ptr) {
-  XELOGD("NetDll_select: nfds={}, timeout={:08X}", nfds.value(),
-         timeout_ptr.guest_address());
+static int NetDllSelectWithHostTimeout(uint32_t nfds, uint32_t readfds_ptr,
+                                        uint32_t writefds_ptr,
+                                        uint32_t exceptfds_ptr,
+                                        bool has_timeout,
+                                        uint64_t timeout_ms) {
+  auto* mem = kernel_memory();
+  x_fd_set* readfds =
+      readfds_ptr ? mem->TranslateVirtual<x_fd_set*>(readfds_ptr) : nullptr;
+  x_fd_set* writefds =
+      writefds_ptr ? mem->TranslateVirtual<x_fd_set*>(writefds_ptr) : nullptr;
+  x_fd_set* exceptfds =
+      exceptfds_ptr ? mem->TranslateVirtual<x_fd_set*>(exceptfds_ptr) : nullptr;
 
   host_set host_readfds = {0};
   fd_set native_readfds = {0};
@@ -1051,14 +1442,11 @@ int_result_t NetDll_select_entry(dword_t caller, dword_t nfds,
     }
     host_exceptfds.Store(&native_exceptfds);
   }
+  timeval timeout = {0, 0};
   timeval* timeout_in = nullptr;
-  timeval timeout;
-  if (timeout_ptr) {
-    timeout = {static_cast<int32_t>(timeout_ptr.as_array<int32_t>()[0]),
-               static_cast<int32_t>(timeout_ptr.as_array<int32_t>()[1])};
-    Clock::ScaleGuestDurationTimeval(
-        reinterpret_cast<int32_t*>(&timeout.tv_sec),
-        reinterpret_cast<int32_t*>(&timeout.tv_usec));
+  if (has_timeout) {
+    timeout.tv_sec = static_cast<long>(timeout_ms / 1000);
+    timeout.tv_usec = static_cast<long>((timeout_ms % 1000) * 1000);
     timeout_in = &timeout;
   }
 #ifdef XE_PLATFORM_WIN32
@@ -1078,11 +1466,20 @@ int_result_t NetDll_select_entry(dword_t caller, dword_t nfds,
     // thread. Poll instead and park between polls until the timeout.
     auto* scheduler = kernel_state()->guest_scheduler();
     uint64_t deadline_ms = 0;
-    if (timeout_in) {
-      // Rounded up so it never waits less than asked.
-      deadline_ms = Clock::QueryHostUptimeMillis() +
-                    uint64_t(timeout.tv_sec) * 1000 +
-                    (timeout.tv_usec + 999) / 1000;
+    if (has_timeout) {
+      deadline_ms = Clock::QueryHostUptimeMillis() + timeout_ms;
+    }
+    XThread* self = XThread::GetCurrentFiberThread();
+    XThread::ScopedCheckpointYield yield_scope(
+        self, XThread::CheckpointYieldKind::kNetSelect);
+    if (self) {
+      auto& d = self->checkpoint_yield();
+      d.wait_count = nfds;
+      d.aux_ptr_1 = readfds_ptr;
+      d.aux_ptr_2 = writefds_ptr;
+      d.aux_ptr_3 = exceptfds_ptr;
+      d.has_timeout = has_timeout;
+      d.deadline_ms = deadline_ms;
     }
     while (true) {
       timeval poll_timeout = {0, 0};
@@ -1090,7 +1487,7 @@ int_result_t NetDll_select_entry(dword_t caller, dword_t nfds,
                    writefds ? &native_writefds : nullptr,
                    exceptfds ? &native_exceptfds : nullptr, &poll_timeout);
       if (ret != 0 ||
-          (timeout_in && Clock::QueryHostUptimeMillis() >= deadline_ms)) {
+          (has_timeout && Clock::QueryHostUptimeMillis() >= deadline_ms)) {
         break;
       }
       // A select with nothing ready empties the sets. Refill them first.
@@ -1134,6 +1531,37 @@ int_result_t NetDll_select_entry(dword_t caller, dword_t nfds,
 
   // TODO(gibbed): modify ret to be what's actually copied to the guest fd_sets?
   return ret;
+}
+
+int xeCompleteNetSelectResume(uint32_t nfds, uint32_t readfds_ptr,
+                              uint32_t writefds_ptr, uint32_t exceptfds_ptr,
+                              bool has_timeout, uint64_t remaining_ms) {
+  return NetDllSelectWithHostTimeout(nfds, readfds_ptr, writefds_ptr,
+                                     exceptfds_ptr, has_timeout, remaining_ms);
+}
+
+int_result_t NetDll_select_entry(dword_t caller, dword_t nfds,
+                                 pointer_t<x_fd_set> readfds,
+                                 pointer_t<x_fd_set> writefds,
+                                 pointer_t<x_fd_set> exceptfds,
+                                 lpvoid_t timeout_ptr) {
+  XELOGD("NetDll_select: nfds={}, timeout={:08X}", nfds.value(),
+         timeout_ptr.guest_address());
+  bool has_timeout = false;
+  uint64_t timeout_ms = 0;
+  if (timeout_ptr) {
+    timeval timeout = {static_cast<int32_t>(timeout_ptr.as_array<int32_t>()[0]),
+                       static_cast<int32_t>(timeout_ptr.as_array<int32_t>()[1])};
+    Clock::ScaleGuestDurationTimeval(
+        reinterpret_cast<int32_t*>(&timeout.tv_sec),
+        reinterpret_cast<int32_t*>(&timeout.tv_usec));
+    has_timeout = true;
+    timeout_ms = uint64_t(std::max<int32_t>(0, timeout.tv_sec)) * 1000 +
+                 uint64_t(std::max<int32_t>(0, timeout.tv_usec) + 999) / 1000;
+  }
+  return NetDllSelectWithHostTimeout(
+      nfds, readfds.guest_address(), writefds.guest_address(),
+      exceptfds.guest_address(), has_timeout, timeout_ms);
 }
 DECLARE_XAM_EXPORT1(NetDll_select, kNetworking, kImplemented);
 
@@ -1230,8 +1658,14 @@ dword_result_t NetDll_sendto_entry(dword_t caller, dword_t socket_handle,
     return -1;
   }
 
-  N_XSOCKADDR_IN native_to(to_ptr);
-  int ret = socket->SendTo(buf_ptr, buf_len, flags, &native_to, to_len);
+  // A NULL destination sends to the connected peer.
+  N_XSOCKADDR_IN native_to;
+  N_XSOCKADDR_IN* to = nullptr;
+  if (to_ptr) {
+    native_to = *to_ptr;
+    to = &native_to;
+  }
+  int ret = socket->SendTo(buf_ptr, buf_len, flags, to, to_len);
   if (ret == -1) {
     XThread::SetLastError(socket->GetLastWSAError());
   }
@@ -1329,22 +1763,51 @@ dword_result_t NetDll_getpeername_entry(dword_t caller, dword_t socket_handle,
 }
 DECLARE_XAM_EXPORT1(NetDll_getpeername, kNetworking, kImplemented);
 
-dword_result_t NetDll_XNetCreateKey_entry(dword_t caller, lpdword_t key_id,
-                                          lpdword_t exchange_key) {
-  kernel_memory()->Fill(key_id.guest_address(), 8, 0xBE);
-  kernel_memory()->Fill(exchange_key.guest_address(), 16, 0xBE);
+dword_result_t NetDll_XNetCreateKey_entry(dword_t caller,
+                                          pointer_t<XNKID> key_id,
+                                          pointer_t<XNKEY> exchange_key) {
+  if (!systemlink::Enabled()) {
+    kernel_memory()->Fill(key_id.guest_address(), 8, 0xBE);
+    kernel_memory()->Fill(exchange_key.guest_address(), 16, 0xBE);
+    return 0;
+  }
+  // A random one, of the system link kind: a host's session is told apart
+  // from the next by it.
+  XNKID kid;
+  XNKEY key;
+  RandomBytes(kid.ab, sizeof(kid.ab));
+  RandomBytes(key.ab, sizeof(key.ab));
+  kid.ab[0] &= 0x1F;
+  *key_id = kid;
+  *exchange_key = key;
   return 0;
 }
-DECLARE_XAM_EXPORT1(NetDll_XNetCreateKey, kNetworking, kStub);
+DECLARE_XAM_EXPORT1(NetDll_XNetCreateKey, kNetworking, kImplemented);
 
-dword_result_t NetDll_XNetRegisterKey_entry(dword_t caller, lpdword_t key_id,
-                                            lpdword_t exchange_key) {
+dword_result_t NetDll_XNetRegisterKey_entry(dword_t caller,
+                                            pointer_t<XNKID> key_id,
+                                            pointer_t<XNKEY> exchange_key) {
+  if (key_id) {
+    std::lock_guard<std::mutex> lock(xnaddr_mutex);
+    registered_key = *key_id;
+    key_registered = true;
+    if (systemlink::Enabled()) {
+      XELOGI("System link: title registered session key {:02X}{:02X}..",
+             key_id->ab[0], key_id->ab[1]);
+    }
+  }
   return 0;
 }
-DECLARE_XAM_EXPORT1(NetDll_XNetRegisterKey, kNetworking, kStub);
+DECLARE_XAM_EXPORT1(NetDll_XNetRegisterKey, kNetworking, kImplemented);
 
 dword_result_t NetDll_XNetUnregisterKey_entry(dword_t caller,
-                                              lpdword_t key_id) {
+                                              pointer_t<XNKID> key_id) {
+  std::lock_guard<std::mutex> lock(xnaddr_mutex);
+  if (key_id && key_registered &&
+      !std::memcmp(key_id->ab, registered_key.ab, sizeof(registered_key.ab))) {
+    registered_key = {};
+    key_registered = false;
+  }
   return 0;
 }
 DECLARE_XAM_EXPORT1(NetDll_XNetUnregisterKey, kNetworking, kStub);

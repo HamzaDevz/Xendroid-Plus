@@ -4,6 +4,8 @@ package xendroid.compose.settings
  *  [Setting.desc] by the schema helpers. */
 object SettingDescriptions {
     val byName: Map<String, String> = mapOf(
+        "zerofg_mode" to "Mobile-native frame generation, optimized end to end for performance and image quality: dense motion with the camera, a HUD hold and wipe handling. Frame-rate limit recommended: set the game's limit to its own rate (30 or 60) for the most even pacing. Vulkan 1.3 required. Hot-swappable from the Frame generation menu",
+        "zerofg_multiplier" to "Frames shown per game frame: x2 (one generated), x3 or x4, capped by what the display refresh holds (x4 from 30 fps is x2 on a 60 Hz screen). Even motion needs N x the game's rate to match the display (30 fps on 120 Hz: x4; 40 fps: x3).",
         // Redesign: the core's own cvars the app now shows; texts follow the core's descriptions.
         "internal_display_resolution_x" to "Width reported to the game when the display mode is Custom. The core accepts 1 to 1920",
         "internal_display_resolution_y" to "Height reported to the game when the display mode is Custom. The core accepts 1 to 1080",
@@ -101,8 +103,13 @@ object SettingDescriptions {
         "kernel_cert_monitor" to "Reports the certification monitor as present to the game (debug/testing feature)",
         "kernel_debug_monitor" to "Reports a debug monitor (remote debugger) as attached to the game",
         "kernel_display_gamma_type" to "Display gamma curve reported to games; BT.709 best matches a 360 on an HDTV",
-        "network_enabled" to "Lets games open network sockets. They cannot reach a real peer, but " +
+        "network_enabled" to "Lets games open network sockets. Without System link they cannot reach a real peer, but " +
             "some games crash when socket creation fails. Turn off only for a game that hangs online",
+        "systemlink" to "Plays system link with the devices on the same Wi-Fi, as 360s on one network: start the game's " +
+            "System Link mode on each. Every device needs it on, and the network must let devices see each other. " +
+            "Some games also need a patch: Halo 3 joins only with \"Allow public IP addresses.\" on in its Game patches",
+        "systemlink_peers" to "Devices the Wi-Fi's broadcasts don't reach, by IP address and separated by commas: another " +
+            "subnet, or a VPN such as ZeroTier or Tailscale. Naming one on either device is enough",
         "kernel_pix" to "Exposes the PIX GPU profiler interface to the game for debug captures",
         "license_mask" to "Content license mask: 0 = none, 1 = full-version license (unlocks XBLA trials), -1 = all",
         "log_safepoint_pc" to "Records where each guest thread last reached a yield point, so a freeze report can say where a stuck thread actually is instead of only where it last called from. Slows the emulator slightly; turn on only when chasing a freeze",
@@ -123,7 +130,7 @@ object SettingDescriptions {
         "occlusion_query" to "How visibility queries (lens flares, culling, auto-exposure) are answered: faked, async, or exact",
         "postprocess_antialiasing" to "Apply FXAA post-process anti-aliasing to smooth edges; recommended when CAS or FSR is active",
         "postprocess_dither" to "Dither the final image down to 8-bit color for smoother gradients; disable on true 10-bit displays",
-        "postprocess_scaling_and_sharpening" to "Upscaling filter for the final image, from plain bilinear to AMD CAS sharpening, FSR upscaling, Qualcomm SGSR (experimental), Lanczos (sharp edges without halos) or a CRT look (scanlines and darker corners); the cost of SGSR, Lanczos and CRT on a phone is not measured yet",
+        "postprocess_scaling_and_sharpening" to "Upscaling filter for the final image, from plain bilinear to AMD CAS sharpening, FSR upscaling, Qualcomm SGSR (experimental), SGSR1 Edge Direction, Lanczos (sharp edges without halos) or a CRT look (scanlines and darker corners); the cost of these spatial filters on a phone depends on the selected variant",
         "present_letterbox" to "Keep the game's aspect ratio by adding black bars instead of stretching to fill the screen",
         "present_render_pass_clear" to "Clear the whole screen via the render pass instead of separate clears of the letterbox bars",
         "protect_on_release" to "Locks freed memory so any later access faults, catching use-after-free bugs",
@@ -150,14 +157,14 @@ object SettingDescriptions {
         "trace_gpu_stream" to "Trace all GPU command packets for debugging; very slow",
         "turnip_debug" to "Comma-separated TU_DEBUG flags for the Turnip driver; e.g. sysmem disables tiled rendering (Turnip only)",
         "use_50Hz_mode" to "Runs PAL games in 50Hz (PAL-50) mode instead of 60Hz",
-        "use_dedicated_xma_thread" to "Decodes XMA audio on its own thread; disabling may sound better but costs performance",
+        "use_dedicated_xma_thread" to "Decodes XMA audio on a dedicated thread; off (default) decodes inline on the kicking thread, eliminating cross-thread futex/wakeup overhead on most titles",
         "user_country" to "Console country/region ID reported to games",
         "user_language" to "Console language ID reported to games (1=English, 2=Japanese, 3=German, ...)",
         "validate_hir" to "Runs extra validation on the JIT's intermediate code during compilation; slow, for debugging",
         "value_convert_7e3_8888_reuse" to "Decode HDR EDRAM tiles reused as 8-bit color before blending, avoiding garbage-colored backgrounds",
         "video_standard" to "Video signal standard the console reports (NTSC, NTSC-J, or PAL); can affect region behavior",
         "vulkan_allow_present_mode_fifo_relaxed" to "Allow relaxed vsync presentation, which may tear when frames miss the display refresh rate",
-        "vulkan_allow_present_mode_immediate" to "Allow immediate presentation for lowest latency, at the cost of possible tearing",
+        "vulkan_allow_present_mode_immediate" to "Allow immediate presentation for lowest latency, at the cost of possible tearing. Off by default on Android to avoid uncapped power draw and heat",
         "vulkan_allow_present_mode_mailbox" to "Allow mailbox presentation, giving low latency without tearing when the driver supports it. Off by default: on HyperOS the image could freeze after minutes of play with it",
         "vulkan_async_skip_draws" to "Drop draws whose shaders are still compiling instead of waiting; brief pop-in instead of stutter",
         "vulkan_cache_texture_descriptors" to "Reuse texture/sampler descriptor sets across unchanged draws; disable to debug texture corruption",
@@ -179,5 +186,33 @@ object SettingDescriptions {
         "writable_executable_memory" to "Allows memory that is both writable and executable, mimicking platforms that permit it",
         "xma_decoder" to "Which XMA audio decoder to use, trading stability against legacy Xenia behavior",
         "xmp_default_volume" to "Default music player volume (0-100) used when the game doesn't set one",
+        "iso_stream_pread" to "Streams .iso disc images on demand with pread64 and a 16 MB block cache instead of mapping all 8.5 GB into virtual memory, saving 2 to 5 GB of RAM and preventing system lmkd kills",
+        "jit_frame_start" to "Holds the first controller read of each guest frame until just before the GPU needs it, cutting input-to-present latency by ~20 ms. Auto bypasses the hold when frame generation paces output",
+        "vulkan_xclipse_bc_transcode" to "Transcodes BCn/DXN textures on the GPU to ASTC 4x4 and EAC R11G11 on Samsung Xclipse drivers where BC4/BC5 decode can return black texels",
+        "vulkan_msaa_4x_as_2x2" to "Emulates Xenos 4x MSAA EDRAM tiles at 2x2 resolution in single-sample attachments on Arm Mali/PanVK so hardware AFBC compression stays active",
+        "vulkan_adreno_bcenabler" to "Patches older stock Qualcomm Adreno 6xx Vulkan drivers via libadrenotools bcenabler to unlock native silicon BCn texture decompression",
+        "vulkan_memexport_batch" to "Coalesces consecutive disjoint vertex memexport draws into batched compute dispatches outside the render pass, cutting GPU idle bubbles in Halo: Reach and UE3 titles",
+        "spirv_forward_jump_segments" to "Emits acyclic sequential SPIR-V segments when Xenos shaders have no backward jumps, avoiding giant OpSwitch loops that stall mobile shader compilers",
+        "spirv_nonfinite_safe_fmul" to "Runs static +-Inf/NaN taint analysis so provably finite products emit pure IEEE OpFMul without Shader Model 3 zero-select instructions",
+        "spirv_texture_iscale_specialization" to "Specializes per-pipeline integer texture coordinate scaling so unused scaling branches fold away at pipeline compile time",
+        "vulkan_shader_register_ssa" to "Promotes Xenos general-purpose registers (r0..r63) to scalarized SPIR-V SSA variables when relative register addressing is absent",
+        "vulkan_shader_object" to "Compiles vertex and pixel shaders independently via VK_EXT_shader_object where supported to eliminate monolithic pipeline permutation stutter",
+        "vulkan_graphics_pipeline_library" to "Uses VK_EXT_graphics_pipeline_library fast-linking with background LTO optimization to eliminate mid-game pipeline stutter",
+        "vulkan_fable2_float24_depth" to "Quantizes fragment depth to Xbox 360 20e4 float24 precision in the pixel shader, fixing transparent terrain seams in Fable II",
+        "vulkan_tight_render_area" to "Restricts VkRenderPassBeginInfo renderArea to dirty and scissor bounds to save tile memory traffic on mobile TBDR GPUs",
+        "a64_call_aware_volatile_gprs" to "Expands ARM64 JIT register allocation from 7 to 16 GPRs by assigning caller-saved x5..x13 to HIR intervals that do not cross helper calls",
+        "a64_fast_vmx_estimates" to "Emits inline ARM64 frsqrte/frecpe + 1 Newton-Raphson step for PowerPC VMX reciprocal and rsqrt estimates",
+        "enable_early_precompilation" to "Precompiles guest functions listed in the XEX .pdata table across worker threads during module load to reduce early-game JIT stutter",
+        "shm_coalesce_writewatch_pages" to "Coalesces guest writewatch page-fault unprotects into aligned 64 KB blocks, cutting mprotect syscalls and TLB shootdowns by up to 67%",
+        "file_read_no_apc_inline" to "Queues asynchronous NtReadFile I/O completion APCs instead of firing them inline before returning, fixing hangs in Peter Jackson's King Kong",
+        "gpu_texture_lod_bias" to "Shifts mipmap detail level on 3D textures to save GPU bandwidth on mobile devices (0 keeps game default; +1 uses half-res mips). Applies from next launch",
+        "vulkan_android_present_divisor" to "Reduces high-DPI panel swapchain size by an integer factor while keeping at least the game's render resolution (saves GPU time on QHD+/tablet displays). Auto picks automatically; Native panel disables",
+        "vulkan_defer_resolve_clears" to "Folds eligible EDRAM resolve clears into the next draw render pass via LOAD_OP_CLEAR or in-pass clears, cutting tile-memory round-trips on mobile GPUs",
+        "vulkan_auto_vrs_thermal" to "Dynamically scales 3D multisampled scene shading rate (1x1 -> 2x1 -> 2x2) when Android thermal pressure rises (never affects 1x post-processing or HUD). Applies from next launch",
+        "adpf_cpu_performance_hint" to "Registers live guest CPU worker threads with an Android ADPF performance hint session to stabilize clocks under heavy CPU load",
+        "jit_warmup_jprof" to "Saves discovered PowerPC function addresses per game (.jprof) and pre-translates them in the background on next launch to cut gameplay JIT stutter",
+        "content_loose_dirs" to "Semicolon-separated folders (searched up to 2 subfolder levels deep) for title updates and DLC packages kept as files beside your games. Mounted read-only in place; installed content in the content root always takes precedence",
+        "content_root_secondary" to "Optional secondary content root (for example on an SD card) for content type folders moved off the primary content root. Used only when the primary content root does not already have that title and content type folder",
+        "auto_disc_swap" to "Automatically tries sibling disc images (.iso, .xiso, .zar) in the current game's folder when a multi-disc game asks to swap discs, falling back to the manual disc picker if none match",
     )
 }

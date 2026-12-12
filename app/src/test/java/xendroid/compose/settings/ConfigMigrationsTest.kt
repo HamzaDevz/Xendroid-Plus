@@ -8,6 +8,8 @@ import org.junit.Test
 import xendroid.compose.settings.ConfigMigrations.Update
 
 class ConfigMigrationsTest {
+    private val jitFrameStart = Update(2026111918, "HID", "jit_frame_start", "int", "2", "0")
+    private val immediate = Update(2026111801, "Vulkan", "vulkan_allow_present_mode_immediate", "bool", "true", "false")
     private val mailbox = Update(2026100712, "Vulkan", "vulkan_allow_present_mode_mailbox", "bool", "true", "false")
     private val leaf = Update(2026100512, "CPU", "inline_leaf_max_instructions", "int", "16", "32")
     private val ir3 = Update(2026100511, "Vulkan", "ir3_debug", "string", "", "noearlypreamble")
@@ -80,5 +82,58 @@ class ConfigMigrationsTest {
         assertFalse(ConfigMigrations.writable(ir3.copy(newDefault = "16")))
         assertFalse(ConfigMigrations.writable(ir3.copy(newDefault = "true")))
         assertFalse(ConfigMigrations.writable(leaf.copy(newDefault = "4294967295")))
+    }
+
+    @Test fun immediatePresentModeDefaultMigrationUpdatesOldConfigOnce() {
+        val plan = ConfigMigrations.plan(listOf(mailbox, immediate), file(
+            "Config|defaults_date" to "2026100712",
+            "Vulkan|vulkan_allow_present_mode_immediate" to "true"))!!
+        assertEquals(listOf(immediate), plan.writes)
+        assertEquals(2026111801L, plan.date)
+        assertNull(ConfigMigrations.plan(listOf(mailbox, immediate), file(
+            "Config|defaults_date" to "2026111801",
+            "Vulkan|vulkan_allow_present_mode_immediate" to "true")))
+    }
+
+    @Test fun jitFrameStartDefaultMigrationDisablesOldAutoDefaultOnce() {
+        val plan = ConfigMigrations.plan(listOf(immediate, jitFrameStart), file(
+            "Config|defaults_date" to "2026111823",
+            "HID|jit_frame_start" to "2"))!!
+        assertEquals(listOf(jitFrameStart), plan.writes)
+        assertEquals(2026111918L, plan.date)
+        assertNull(ConfigMigrations.plan(listOf(immediate, jitFrameStart), file(
+            "Config|defaults_date" to "2026111918",
+            "HID|jit_frame_start" to "2")))
+    }
+
+    @Test fun legacyMountCacheFalseIsRemovedOnUpgradeFrom050AndRc1() {
+        val upgrade050 = ConfigMigrations.plan(emptyList(), file(
+            "Config|defaults_date" to "2026120512",
+            "Storage|mount_cache" to "false"), ConfigMigrations.ANDROID_LEGACY_REMOVALS)!!
+        assertEquals(listOf(ConfigMigrations.Removal(2026120812L, "Storage", "mount_cache", "bool", "false")), upgrade050.removals)
+        assertEquals(2026120812L, upgrade050.date)
+
+        val upgradeRc1 = ConfigMigrations.plan(emptyList(), file(
+            "Config|defaults_date" to "2026120612",
+            "Storage|mount_cache" to "FALSE"), ConfigMigrations.ANDROID_LEGACY_REMOVALS)!!
+        assertEquals(1, upgradeRc1.removals.size)
+        assertEquals(2026120812L, upgradeRc1.date)
+    }
+
+    @Test fun explicitMountCacheTrueOrPostMigrationFalseAndAbsentArePreserved() {
+        val explicitTrue = ConfigMigrations.plan(emptyList(), file(
+            "Config|defaults_date" to "2026120512",
+            "Storage|mount_cache" to "true"), ConfigMigrations.ANDROID_LEGACY_REMOVALS)!!
+        assertTrue(explicitTrue.removals.isEmpty())
+        assertEquals(2026120812L, explicitTrue.date)
+
+        assertNull(ConfigMigrations.plan(emptyList(), file(
+            "Config|defaults_date" to "2026120812",
+            "Storage|mount_cache" to "false"), ConfigMigrations.ANDROID_LEGACY_REMOVALS))
+
+        val cleanInstall = ConfigMigrations.plan(emptyList(), file(
+            "Config|defaults_date" to "2026072714"), ConfigMigrations.ANDROID_LEGACY_REMOVALS)!!
+        assertTrue(cleanInstall.removals.isEmpty())
+        assertEquals(2026120812L, cleanInstall.date)
     }
 }

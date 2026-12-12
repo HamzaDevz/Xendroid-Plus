@@ -90,6 +90,8 @@ private val TITLES: Map<String, Int> = mapOf(
     "Kernel|apply_title_update" to R.string.st_t_kernel_apply_title_update,
     "Kernel|allow_incompatible_title_update" to R.string.st_t_kernel_allow_incompatible_title_update,
     "Kernel|network_enabled" to R.string.st_t_kernel_network_enabled,
+    "Network|systemlink" to R.string.st_t_network_systemlink,
+    "Network|systemlink_peers" to R.string.st_t_network_systemlink_peers,
     "Content|license_mask" to R.string.st_t_content_license_mask,
     "Console|video_standard" to R.string.st_t_console_video_standard,
     "Console|use_50Hz_mode" to R.string.st_t_console_use_50hz_mode,
@@ -97,6 +99,31 @@ private val TITLES: Map<String, Int> = mapOf(
     "Logging|log_mask" to R.string.st_t_logging_log_mask,
     "Display|show_debug_overlay" to R.string.st_t_display_show_debug_overlay,
     "Logging|log_sessions_keep" to R.string.st_t_logging_log_sessions_keep,
+    "Storage|iso_stream_pread" to R.string.st_t_storage_iso_stream_pread,
+    "HID|jit_frame_start" to R.string.st_t_hid_jit_frame_start,
+    "Vulkan|vulkan_xclipse_bc_transcode" to R.string.st_t_vulkan_vulkan_xclipse_bc_transcode,
+    "Vulkan|vulkan_msaa_4x_as_2x2" to R.string.st_t_vulkan_vulkan_msaa_4x_as_2x2,
+    "Vulkan|vulkan_adreno_bcenabler" to R.string.st_t_vulkan_vulkan_adreno_bcenabler,
+    "Vulkan|vulkan_memexport_batch" to R.string.st_t_vulkan_vulkan_memexport_batch,
+    "GPU|spirv_forward_jump_segments" to R.string.st_t_gpu_spirv_forward_jump_segments,
+    "GPU|spirv_nonfinite_safe_fmul" to R.string.st_t_gpu_spirv_nonfinite_safe_fmul,
+    "GPU|spirv_texture_iscale_specialization" to R.string.st_t_gpu_spirv_texture_iscale_specialization,
+    "GPU|vulkan_shader_register_ssa" to R.string.st_t_gpu_vulkan_shader_register_ssa,
+    "Vulkan|vulkan_shader_object" to R.string.st_t_vulkan_vulkan_shader_object,
+    "Vulkan|vulkan_graphics_pipeline_library" to R.string.st_t_vulkan_vulkan_graphics_pipeline_library,
+    "GPU|vulkan_fable2_float24_depth" to R.string.st_t_gpu_vulkan_fable2_float24_depth,
+    "Vulkan|vulkan_tight_render_area" to R.string.st_t_vulkan_vulkan_tight_render_area,
+    "CPU|a64_call_aware_volatile_gprs" to R.string.st_t_cpu_a64_call_aware_volatile_gprs,
+    "CPU|a64_fast_vmx_estimates" to R.string.st_t_cpu_a64_fast_vmx_estimates,
+    "CPU|enable_early_precompilation" to R.string.st_t_cpu_enable_early_precompilation,
+    "Memory|shm_coalesce_writewatch_pages" to R.string.st_t_memory_shm_coalesce_writewatch_pages,
+    "Kernel|file_read_no_apc_inline" to R.string.st_t_kernel_file_read_no_apc_inline,
+    "GPU|gpu_texture_lod_bias" to R.string.st_t_gpu_gpu_texture_lod_bias,
+    "Vulkan|vulkan_android_present_divisor" to R.string.st_t_vulkan_vulkan_android_present_divisor,
+    "GPU|vulkan_defer_resolve_clears" to R.string.st_t_gpu_vulkan_defer_resolve_clears,
+    "GPU|vulkan_auto_vrs_thermal" to R.string.st_t_gpu_vulkan_auto_vrs_thermal,
+    "CPU|adpf_cpu_performance_hint" to R.string.st_t_cpu_adpf_cpu_performance_hint,
+    "CPU|jit_warmup_jprof" to R.string.st_t_cpu_jit_warmup_jprof,
 )
 
 private val DESCRIPTIONS: Map<String, Int> = mapOf(
@@ -174,6 +201,8 @@ private val DESCRIPTIONS: Map<String, Int> = mapOf(
     "Kernel|apply_title_update" to R.string.st_d_kernel_apply_title_update,
     "Kernel|allow_incompatible_title_update" to R.string.st_d_kernel_allow_incompatible_title_update,
     "Kernel|network_enabled" to R.string.st_d_kernel_network_enabled,
+    "Network|systemlink" to R.string.st_d_network_systemlink,
+    "Network|systemlink_peers" to R.string.st_d_network_systemlink_peers,
     "Content|license_mask" to R.string.st_d_content_license_mask,
     "Console|video_standard" to R.string.st_d_console_video_standard,
     "Console|use_50Hz_mode" to R.string.st_d_console_use_50hz_mode,
@@ -181,6 +210,31 @@ private val DESCRIPTIONS: Map<String, Int> = mapOf(
     "Logging|log_mask" to R.string.st_d_logging_log_mask,
     "Display|show_debug_overlay" to R.string.st_d_display_show_debug_overlay,
     "Logging|log_sessions_keep" to R.string.st_d_logging_log_sessions_keep,
+    "Storage|iso_stream_pread" to R.string.st_d_storage_iso_stream_pread,
+    "HID|jit_frame_start" to R.string.st_d_hid_jit_frame_start,
+    "Vulkan|vulkan_xclipse_bc_transcode" to R.string.st_d_vulkan_vulkan_xclipse_bc_transcode,
+    "Vulkan|vulkan_msaa_4x_as_2x2" to R.string.st_d_vulkan_vulkan_msaa_4x_as_2x2,
+    "Vulkan|vulkan_adreno_bcenabler" to R.string.st_d_vulkan_vulkan_adreno_bcenabler,
+    "Vulkan|vulkan_memexport_batch" to R.string.st_d_vulkan_vulkan_memexport_batch,
+    "GPU|spirv_forward_jump_segments" to R.string.st_d_gpu_spirv_forward_jump_segments,
+    "GPU|spirv_nonfinite_safe_fmul" to R.string.st_d_gpu_spirv_nonfinite_safe_fmul,
+    "GPU|spirv_texture_iscale_specialization" to R.string.st_d_gpu_spirv_texture_iscale_specialization,
+    "GPU|vulkan_shader_register_ssa" to R.string.st_d_gpu_vulkan_shader_register_ssa,
+    "Vulkan|vulkan_shader_object" to R.string.st_d_vulkan_vulkan_shader_object,
+    "Vulkan|vulkan_graphics_pipeline_library" to R.string.st_d_vulkan_vulkan_graphics_pipeline_library,
+    "GPU|vulkan_fable2_float24_depth" to R.string.st_d_gpu_vulkan_fable2_float24_depth,
+    "Vulkan|vulkan_tight_render_area" to R.string.st_d_vulkan_vulkan_tight_render_area,
+    "CPU|a64_call_aware_volatile_gprs" to R.string.st_d_cpu_a64_call_aware_volatile_gprs,
+    "CPU|a64_fast_vmx_estimates" to R.string.st_d_cpu_a64_fast_vmx_estimates,
+    "CPU|enable_early_precompilation" to R.string.st_d_cpu_enable_early_precompilation,
+    "Memory|shm_coalesce_writewatch_pages" to R.string.st_d_memory_shm_coalesce_writewatch_pages,
+    "Kernel|file_read_no_apc_inline" to R.string.st_d_kernel_file_read_no_apc_inline,
+    "GPU|gpu_texture_lod_bias" to R.string.st_d_gpu_gpu_texture_lod_bias,
+    "Vulkan|vulkan_android_present_divisor" to R.string.st_d_vulkan_vulkan_android_present_divisor,
+    "GPU|vulkan_defer_resolve_clears" to R.string.st_d_gpu_vulkan_defer_resolve_clears,
+    "GPU|vulkan_auto_vrs_thermal" to R.string.st_d_gpu_vulkan_auto_vrs_thermal,
+    "CPU|adpf_cpu_performance_hint" to R.string.st_d_cpu_adpf_cpu_performance_hint,
+    "CPU|jit_warmup_jprof" to R.string.st_d_cpu_jit_warmup_jprof,
 )
 
 private val CATEGORIES: Map<String, Int> = mapOf(
@@ -202,6 +256,24 @@ fun settingSearchText(context: Context, s: Setting): String =
 @Composable
 fun categoryTitle(category: SettingsCategory): String = CATEGORIES[category.title]?.let { stringResource(it) } ?: category.title
 
+/** String resource for a translated ListChoice option shared by [optionLabel] and [optionText]. */
+internal fun listOptionStringRes(key: String, value: String): Int? = when (key) {
+    "GPU|gpu_texture_lod_bias" -> when (value) {
+        "0" -> R.string.xd_opt_lod_off
+        "1" -> R.string.xd_opt_lod_1
+        "2" -> R.string.xd_opt_lod_2
+        else -> null
+    }
+    "Vulkan|vulkan_android_present_divisor" -> when (value) {
+        "0" -> R.string.xd_opt_div_auto
+        "1" -> R.string.xd_opt_div_native
+        "2" -> R.string.xd_opt_div_half
+        "3" -> R.string.xd_opt_div_third
+        else -> null
+    }
+    else -> null
+}
+
 /** A list option as shown; only words are translated (sizes, codes and filter names stay). */
 @Composable
 fun optionLabel(s: Setting.ListChoice, value: String, english: String): String = when {
@@ -209,7 +281,7 @@ fun optionLabel(s: Setting.ListChoice, value: String, english: String): String =
     s.key == "GPU|anisotropic_override" && value == "-1" -> stringResource(R.string.set_aniso_game)
     s.key == "GPU|anisotropic_override" && value == "0" -> stringResource(R.string.set_option_off)
     s.name.endsWith("_stick_deadzone_percentage") && value == "0.0" -> stringResource(R.string.set_option_off)
-    else -> english
+    else -> listOptionStringRes(s.key, value)?.let { stringResource(it) } ?: english
 }
 
 /** U03: what saving the setting does, in the shown language. */

@@ -79,6 +79,286 @@ inline const char* GetEventName(uint32_t event) {
       return "UNKNOWN";
   }
 }
+void COMMAND_PROCESSOR::ReplayCompiledIndirectBuffer(
+    const xe::gpu::pm4_ib::CompiledIndirectBuffer& compiled) XE_RESTRICT {
+  using xe::gpu::pm4_ib::DecodedIbOp;
+  using xe::gpu::pm4_ib::IbOpKind;
+  const uint32_t* const swapped = compiled.swapped_dwords.data();
+  for (const DecodedIbOp& op : compiled.ops) {
+    if (op.predicated && !(bin_select_ & bin_mask_)) {
+      continue;
+    }
+    switch (op.kind) {
+      case IbOpKind::kType0WriteRange: {
+        const uint32_t* values = swapped + op.data_offset;
+        if (!op.one_reg_wr) {
+          COMMAND_PROCESSOR::WriteRegistersHostEndian(op.base_reg, values,
+                                                      op.count);
+        } else {
+          for (uint32_t m = 0; m < op.count; ++m) {
+            COMMAND_PROCESSOR::WriteRegister(op.base_reg, values[m]);
+          }
+        }
+        break;
+      }
+      case IbOpKind::kType1WritePair: {
+        const uint32_t* values = swapped + op.data_offset;
+        COMMAND_PROCESSOR::WriteRegister(op.base_reg, values[0]);
+        COMMAND_PROCESSOR::WriteRegister(op.aux_reg, values[1]);
+        break;
+      }
+      case IbOpKind::kSetConstant: {
+        const uint32_t index = op.arg0 & 0x7FFu;
+        const uint32_t type = (op.arg0 >> 16) & 0xFFu;
+        const uint32_t* values = swapped + op.data_offset;
+        uint32_t reg_base = 0;
+        switch (type) {
+          case 0:  // ALU
+            reg_base = index + 0x4000u;
+            break;
+          case 1:  // FETCH
+            reg_base = index + 0x4800u;
+            break;
+          case 2:  // BOOL
+            reg_base = index + 0x4900u;
+            break;
+          case 3:  // LOOP
+            reg_base = index + 0x4908u;
+            break;
+          case 4:  // REGISTERS
+            reg_base = index + 0x2000u;
+            break;
+          default:
+            continue;
+        }
+        COMMAND_PROCESSOR::WriteRegistersHostEndian(reg_base, values, op.count);
+        break;
+      }
+      case IbOpKind::kSetConstant2: {
+        COMMAND_PROCESSOR::WriteRegistersHostEndian(
+            op.base_reg, swapped + op.data_offset, op.count);
+        break;
+      }
+      case IbOpKind::kLoadAluConstant: {
+        const uint32_t address = op.arg0;
+        const uint32_t offset_type = op.arg1;
+        const uint32_t index = offset_type & 0x7FFu;
+        const uint32_t type = (offset_type >> 16) & 0xFFu;
+        const uint32_t size_dwords = op.arg2;
+        auto* xlat_address =
+            reinterpret_cast<uint32_t*>(memory_->TranslatePhysical(address));
+        switch (type) {
+          case 0:
+            COMMAND_PROCESSOR::WriteALURangeFromMem(index, xlat_address,
+                                                    size_dwords);
+            break;
+          case 1:
+            COMMAND_PROCESSOR::WriteFetchRangeFromMem(index, xlat_address,
+                                                      size_dwords);
+            break;
+          case 2:
+            COMMAND_PROCESSOR::WriteBoolRangeFromMem(index, xlat_address,
+                                                     size_dwords);
+            break;
+          case 3:
+            COMMAND_PROCESSOR::WriteLoopRangeFromMem(index, xlat_address,
+                                                     size_dwords);
+            break;
+          case 4:
+            COMMAND_PROCESSOR::WriteREGISTERSRangeFromMem(index, xlat_address,
+                                                          size_dwords);
+            break;
+          default:
+            break;
+        }
+        break;
+      }
+      case IbOpKind::kImLoad: {
+        const auto shader_type = static_cast<xenos::ShaderType>(op.arg0);
+        const uint32_t addr = op.arg1;
+        const uint32_t size_dwords = op.arg2;
+        const uint32_t* host_shader_ptr =
+            memory_->TranslatePhysical<uint32_t*>(addr);
+        Shader* shader = [&]<typename Cp>(Cp* cp) -> Shader* {
+          if constexpr (requires(Cp& c, xenos::ShaderType st,
+                                 uint32_t guest_addr, const uint32_t* host_ptr,
+                                 uint32_t dwords) {
+                          c.LoadShaderFromGuestAddress(st, guest_addr, host_ptr,
+                                                       dwords);
+                        }) {
+            return cp->LoadShaderFromGuestAddress(shader_type, addr,
+                                                  host_shader_ptr, size_dwords);
+          } else {
+            return cp->LoadShader(shader_type, host_shader_ptr, size_dwords);
+          }
+        }(this);
+        if (shader_type == xenos::ShaderType::kVertex) {
+          active_vertex_shader_ = shader;
+          active_vertex_shader_ucode_address_ = addr;
+        } else if (shader_type == xenos::ShaderType::kPixel) {
+          active_pixel_shader_ = shader;
+        }
+        break;
+      }
+      case IbOpKind::kDrawIndx:
+      case IbOpKind::kDrawIndx2: {
+        reg::VGT_DRAW_INITIATOR vgt_draw_initiator;
+        vgt_draw_initiator.value = op.arg1;
+        register_file_->values[XE_GPU_REG_VGT_DRAW_INITIATOR] =
+            vgt_draw_initiator.value;
+        const bool is_indexed = (op.flags & 1u) != 0u;
+        IndexBufferInfo index_buffer_info;
+        if (is_indexed) {
+          const uint32_t vgt_dma_base = op.arg2;
+          register_file_->values[XE_GPU_REG_VGT_DMA_BASE] = vgt_dma_base;
+          reg::VGT_DMA_SIZE vgt_dma_size;
+          vgt_dma_size.value = op.arg3;
+          register_file_->values[XE_GPU_REG_VGT_DMA_SIZE] = vgt_dma_size.value;
+          const uint32_t index_size_bytes =
+              vgt_draw_initiator.index_size == xenos::IndexFormat::kInt16
+                  ? sizeof(uint16_t)
+                  : sizeof(uint32_t);
+          index_buffer_info.guest_base = vgt_dma_base & ~(index_size_bytes - 1);
+          index_buffer_info.endianness = vgt_dma_size.swap_mode;
+          index_buffer_info.format = vgt_draw_initiator.index_size;
+          index_buffer_info.length = vgt_dma_size.num_words * index_size_bytes;
+          index_buffer_info.count = vgt_draw_initiator.num_indices;
+        } else {
+          index_buffer_info.guest_base = 0;
+          index_buffer_info.length = 0;
+        }
+        // Keep reader_ positioned right past the draw packet so
+        // PrepareTilingBandDraw() -> GuestReadPtrOffset() produces the exact
+        // same key as the uncached PM4 decoder.
+        reader_.set_read_offset(op.post_packet_byte_offset);
+        if (XE_UNLIKELY(tiling_band_ >= 0 || tiling_band_select_dirty_) &&
+            !COMMAND_PROCESSOR::PrepareTilingBandDraw()) {
+          ++guest_sync_count_;
+          break;
+        }
+        if (!COMMAND_PROCESSOR::PrepareVIZDraw(op.arg0)) {
+          ++guest_sync_count_;
+          break;
+        }
+        auto viz_query = register_file_->Get<reg::PA_SC_VIZ_QUERY>();
+        if (viz_query.viz_query_ena && viz_query.kill_pix_post_hi_z &&
+            !cvars::occlusion_query_viz) {
+          ++guest_sync_count_;
+        } else {
+          const uint64_t fs_draw_begin = COMMAND_PROCESSOR::FrameStatsBegin();
+          const bool draw_succeeded = COMMAND_PROCESSOR::IssueDraw(
+              vgt_draw_initiator.prim_type, vgt_draw_initiator.num_indices,
+              is_indexed ? &index_buffer_info : nullptr,
+              xenos::IsMajorModeExplicit(vgt_draw_initiator.major_mode,
+                                         vgt_draw_initiator.prim_type));
+          COMMAND_PROCESSOR::FrameStatsEndDraw(fs_draw_begin);
+          if (!draw_succeeded) {
+            XELOGE("{}({}, {}, {}): Failed in backend",
+                   op.kind == IbOpKind::kDrawIndx ? "PM4_DRAW_INDX"
+                                                  : "PM4_DRAW_INDX_2",
+                   vgt_draw_initiator.num_indices,
+                   uint32_t(vgt_draw_initiator.prim_type),
+                   uint32_t(vgt_draw_initiator.source_select));
+          }
+        }
+        break;
+      }
+      case IbOpKind::kBinMaskLo:
+        bin_mask_ = (bin_mask_ & 0xFFFFFFFF00000000ull) | op.arg0;
+        break;
+      case IbOpKind::kBinMaskHi:
+        bin_mask_ =
+            (bin_mask_ & 0xFFFFFFFFull) | (static_cast<uint64_t>(op.arg0) << 32);
+        break;
+      case IbOpKind::kBinSelectLo:
+        bin_select_ = (bin_select_ & 0xFFFFFFFF00000000ull) | op.arg0;
+        COMMAND_PROCESSOR::OnBinSelectWritten();
+        break;
+      case IbOpKind::kBinSelectHi:
+        bin_select_ = (bin_select_ & 0xFFFFFFFFull) |
+                      (static_cast<uint64_t>(op.arg0) << 32);
+        COMMAND_PROCESSOR::OnBinSelectWritten();
+        break;
+      case IbOpKind::kBinMask:
+        bin_mask_ = (static_cast<uint64_t>(op.arg0) << 32) | op.arg1;
+        break;
+      case IbOpKind::kBinSelect:
+        bin_select_ = (static_cast<uint64_t>(op.arg0) << 32) | op.arg1;
+        COMMAND_PROCESSOR::OnBinSelectWritten();
+        break;
+      case IbOpKind::kNestedIb: {
+        // NEVER inline nested IBs: position reader_ right past the
+        // INDIRECT_BUFFER packet so ExecuteIndirectBuffer() records the exact
+        // ib_call_sites_[ib_call_depth_] and invalidating the child never
+        // requires cross-IB dependency tracking in the parent.
+        reader_.set_read_offset(op.post_packet_byte_offset);
+        const uint32_t list_ptr = CpuToGpu(op.arg0);
+        COMMAND_PROCESSOR::ExecuteIndirectBuffer(GpuToCpu(list_ptr), op.arg1);
+        break;
+      }
+    }
+  }
+}
+
+bool COMMAND_PROCESSOR::TryExecuteCachedIndirectBuffer(
+    uint32_t ptr, const uint32_t* host_ptr, uint32_t count) XE_RESTRICT {
+  using namespace xe::gpu::pm4_ib;
+  if (!memory_ || !host_ptr) {
+    return false;
+  }
+  COMMAND_PROCESSOR::EnsurePm4IbWatchRegistered();
+  if (!pm4_ib_cache_was_enabled_) {
+    pm4_ib_cache_.InvalidateAll();
+    pm4_ib_cache_was_enabled_ = true;
+  }
+
+  if (auto compiled = pm4_ib_cache_.Lookup(ptr, count)) {
+    COMMAND_PROCESSOR::ReplayCompiledIndirectBuffer(*compiled);
+    return true;
+  }
+
+  const CandidateDecision decision =
+      pm4_ib_cache_.ObserveMiss(ptr, host_ptr, count);
+  if (decision != CandidateDecision::kReadyToCompile) {
+    return false;
+  }
+
+  const DecodeStatus precheck = PrecheckCacheableIndirectBuffer(host_ptr, count);
+  if (precheck != DecodeStatus::kOk) {
+    if (precheck == DecodeStatus::kBailout) {
+      pm4_ib_cache_.MarkCandidateNonCacheable(ptr, count);
+    }
+    return false;
+  }
+
+  IbWatchSnapshot snapshot{};
+  if (!pm4_ib_cache_.BeginArmAndSnapshot(ptr, count, snapshot)) {
+    return false;
+  }
+  // Arm physical write-watch BEFORE decoding payload dwords so any concurrent
+  // guest CPU write bumps the page epoch and CommitIfUnchanged rejects caching.
+  memory_->EnablePhysicalMemoryAccessCallbacks(snapshot.phys_address,
+                                               snapshot.byte_length, true,
+                                               false);
+
+  auto built = std::make_shared<CompiledIndirectBuffer>();
+  const DecodeStatus decode_status =
+      DecodeIndirectBuffer(snapshot.phys_address, host_ptr, count, *built);
+  if (decode_status != DecodeStatus::kOk) {
+    if (decode_status == DecodeStatus::kBailout) {
+      pm4_ib_cache_.MarkCandidateNonCacheable(ptr, count);
+    }
+    return false;
+  }
+
+  if (!pm4_ib_cache_.CommitIfUnchanged(ptr, count, snapshot, built)) {
+    return false;
+  }
+
+  COMMAND_PROCESSOR::ReplayCompiledIndirectBuffer(*built);
+  return true;
+}
+
 void COMMAND_PROCESSOR::ExecuteIndirectBuffer(uint32_t ptr,
                                               uint32_t count) XE_RESTRICT {
   SCOPE_profile_cpu_f("gpu");
@@ -94,10 +374,26 @@ void COMMAND_PROCESSOR::ExecuteIndirectBuffer(uint32_t ptr,
     ib_call_depth_ = call_depth + 1;
     RingBuffer old_reader = reader_;
 
+    uint8_t* host_ib_ptr = memory_->TranslatePhysical(ptr);
     // Execute commands!
-    new (&reader_)
-        RingBuffer(memory_->TranslatePhysical(ptr), count * sizeof(uint32_t));
+    new (&reader_) RingBuffer(host_ib_ptr, count * sizeof(uint32_t));
     reader_.set_write_offset(count * sizeof(uint32_t));
+
+    const bool ib_cache_enabled = cvars::pm4_indirect_buffer_cache;
+    if (XE_UNLIKELY(!ib_cache_enabled && pm4_ib_cache_was_enabled_)) {
+      COMMAND_PROCESSOR::InvalidatePm4IbCache();
+    }
+    if (ib_cache_enabled && count <= xe::gpu::pm4_ib::kIbCacheMaxDwords &&
+        !trace_writer_.is_open() && !bin_trace_.frames_left &&
+        !cvars::disassemble_pm4 && !COMMAND_PROCESSOR::debug_markers_enabled() &&
+        COMMAND_PROCESSOR::TryExecuteCachedIndirectBuffer(
+            ptr, reinterpret_cast<const uint32_t*>(host_ib_ptr), count)) {
+      trace_writer_.WriteIndirectBufferEnd();
+      reader_ = old_reader;
+      ib_call_depth_ = call_depth;
+      return;
+    }
+
     // prefetch the wraparound range
     // it likely is already in L3 cache, but in a zen system it may be another
     // chiplets l3
@@ -109,6 +405,7 @@ void COMMAND_PROCESSOR::ExecuteIndirectBuffer(uint32_t ptr,
       } else {
         // Return up a level if we encounter a bad packet.
         XELOGE("**** INDIRECT RINGBUFFER: Failed to execute packet.");
+        COMMAND_PROCESSOR::LogUnexecutablePacket(false);
         assert_always();
         break;
       }
@@ -355,6 +652,8 @@ bool COMMAND_PROCESSOR::ExecutePacket() {
 #endif
   const uint32_t packet = reader_.ReadAndSwap<uint32_t>();
   const uint32_t packet_type = packet >> 30;
+  recent_packets_[recent_packets_read_++ % kRecentPacketCount] = {
+      COMMAND_PROCESSOR::GuestReadPtrOffset(-4), packet, ib_call_depth_};
 
   XE_LIKELY_IF(packet && packet != 0x0BADF00D) {
     XE_LIKELY_IF((packet != 0xCDCDCDCD)) {
@@ -514,7 +813,8 @@ bool COMMAND_PROCESSOR::ExecutePacketType3(uint32_t packet) XE_RESTRICT {
         // INDIRECT_BUFFERs carry whole per-bin command lists, and running
         // them unconditionally misrenders every tiling title.
         if (opcode == PM4_MEM_WRITE || opcode == PM4_INTERRUPT ||
-            opcode == PM4_EVENT_WRITE || opcode == PM4_EVENT_WRITE_SHD) {
+            opcode == PM4_EVENT_WRITE || opcode == PM4_EVENT_WRITE_SHD ||
+            opcode == PM4_EVENT_WRITE_CFL) {
           static std::atomic<uint32_t> predicated_sync_log_budget{50};
           if (predicated_sync_log_budget.load() > 0 &&
               predicated_sync_log_budget-- > 0) {
@@ -543,6 +843,7 @@ bool COMMAND_PROCESSOR::ExecutePacketType3(uint32_t packet) XE_RESTRICT {
         result = COMMAND_PROCESSOR::ExecutePacketType3_NOP(packet, count);
         break;
       case PM4_INTERRUPT:
+        ++guest_sync_count_;
         result = COMMAND_PROCESSOR::ExecutePacketType3_INTERRUPT(packet, count);
         break;
       case PM4_XE_SWAP:
@@ -554,6 +855,7 @@ bool COMMAND_PROCESSOR::ExecutePacketType3(uint32_t packet) XE_RESTRICT {
                                                                        count);
         break;
       case PM4_WAIT_REG_MEM:
+        ++guest_sync_count_;
         result =
             COMMAND_PROCESSOR::ExecutePacketType3_WAIT_REG_MEM(packet, count);
         break;
@@ -572,14 +874,19 @@ bool COMMAND_PROCESSOR::ExecutePacketType3(uint32_t packet) XE_RESTRICT {
             COMMAND_PROCESSOR::ExecutePacketType3_COND_WRITE(packet, count);
         break;
       case PM4_EVENT_WRITE:
+        ++guest_sync_count_;
         result =
             COMMAND_PROCESSOR::ExecutePacketType3_EVENT_WRITE(packet, count);
         break;
+      // Cache flush done event. Same initiator/address/value layout as SHD.
+      case PM4_EVENT_WRITE_CFL:
       case PM4_EVENT_WRITE_SHD:
+        ++guest_sync_count_;
         result = COMMAND_PROCESSOR::ExecutePacketType3_EVENT_WRITE_SHD(packet,
                                                                        count);
         break;
       case PM4_EVENT_WRITE_EXT:
+        ++guest_sync_count_;
         result = COMMAND_PROCESSOR::ExecutePacketType3_EVENT_WRITE_EXT(packet,
                                                                        count);
         break;
@@ -674,6 +981,7 @@ bool COMMAND_PROCESSOR::ExecutePacketType3(uint32_t packet) XE_RESTRICT {
         }
         bin_select_ = (bin_select_ & 0xFFFFFFFFull) |
                       (static_cast<uint64_t>(value) << 32);
+        COMMAND_PROCESSOR::OnBinSelectWritten();
         if (XE_UNLIKELY(bin_trace_.frames_left)) {
           COMMAND_PROCESSOR::BinTraceSetBin(
               true, COMMAND_PROCESSOR::GuestReadPtrOffset(-8));
@@ -706,6 +1014,7 @@ bool COMMAND_PROCESSOR::ExecutePacketType3(uint32_t packet) XE_RESTRICT {
                                                uint32_t(val_lo));
         }
         bin_select_ = (val_hi << 32) | val_lo;
+        COMMAND_PROCESSOR::OnBinSelectWritten();
         if (XE_UNLIKELY(bin_trace_.frames_left)) {
           COMMAND_PROCESSOR::BinTraceSetBin(
               true, COMMAND_PROCESSOR::GuestReadPtrOffset(-12));
@@ -732,6 +1041,7 @@ bool COMMAND_PROCESSOR::ExecutePacketType3(uint32_t packet) XE_RESTRICT {
         break;
       }
       case PM4_WAIT_FOR_IDLE: {
+        ++guest_sync_count_;
         // This opcode is used by 5454084E while going / being ingame.
         assert_true(count == 1);
         uint32_t value = reader_.ReadAndSwap<uint32_t>();
@@ -739,6 +1049,7 @@ bool COMMAND_PROCESSOR::ExecutePacketType3(uint32_t packet) XE_RESTRICT {
           COMMAND_PROCESSOR::InsertDebugMarker("PM4_WAIT_FOR_IDLE: 0x%08X",
                                                value);
         }
+        COMMAND_PROCESSOR::AwaitHeldSignalsAndMemexport();
         XELOGGPU("GPU wait for idle = {:08X}", value);
         result = true;
         break;
@@ -759,15 +1070,25 @@ bool COMMAND_PROCESSOR::ExecutePacketType3(uint32_t packet) XE_RESTRICT {
         if (trace_state_ == TraceState::kSingleFrame) {
           trace_state_ = TraceState::kDisabled;
           trace_writer_.Close();
+          XELOGI("GPU trace: frame written");
         }
       } else if (trace_state_ == TraceState::kSingleFrame) {
         // New trace request - we only start tracing at the beginning of a
         // frame.
-        uint32_t title_id = kernel_state_->GetExecutableModule()->title_id();
+        auto executable_module = kernel_state_->GetExecutableModule();
+        uint32_t title_id =
+            executable_module ? executable_module->title_id() : 0;
         auto file_name = fmt::format("{:08X}_{}.xtr", title_id, counter_ - 1);
         auto path = trace_frame_path_ / file_name;
-        trace_writer_.Open(path, title_id);
-        InitializeTrace();
+        if (trace_writer_.Open(path, title_id)) {
+          XELOGI("GPU trace: capturing frame {} to {}", counter_ - 1,
+                 xe::path_to_utf8(path));
+          InitializeTrace();
+        } else {
+          // Not left pending, which would try again at every swap.
+          XELOGE("GPU trace: can't write {}", xe::path_to_utf8(path));
+          trace_state_ = TraceState::kDisabled;
+        }
       }
     }
 #endif
@@ -832,11 +1153,7 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_INTERRUPT(
     COMMAND_PROCESSOR::AwaitMemexportForFence("interrupt");
   }
 
-  for (int n = 0; n < 6; n++) {
-    if (cpu_mask & (1 << n)) {
-      graphics_system_->DispatchInterruptCallback(1, n);
-    }
-  }
+  COMMAND_PROCESSOR::DispatchGuestInterrupt(cpu_mask);
   return true;
 }
 XE_NOINLINE
@@ -865,12 +1182,19 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_XE_SWAP(uint32_t packet,
                                          frontbuffer_height);
   }
 
+  ApplyGuestFpsLimitBeforeSwap();
+  VblankProbeSwap();
   const uint64_t fs_swap_begin = COMMAND_PROCESSOR::FrameStatsBegin();
+  const uint64_t fs_swap_epoch = COMMAND_PROCESSOR::frame_stats_reset_epoch();
   COMMAND_PROCESSOR::IssueSwap(frontbuffer_ptr, frontbuffer_width,
                                frontbuffer_height);
-  COMMAND_PROCESSOR::FrameStatsEndSwap(fs_swap_begin);
-  COMMAND_PROCESSOR::FrameHintEndFrame();
+  if (COMMAND_PROCESSOR::frame_stats_reset_epoch() == fs_swap_epoch) {
+    COMMAND_PROCESSOR::FrameStatsEndSwap(fs_swap_begin);
+    COMMAND_PROCESSOR::FrameHintEndFrame();
+  }
+  COMMAND_PROCESSOR::OnTilingBandEndFrame();
   COMMAND_PROCESSOR::BinTraceEndFrame();
+  COMMAND_PROCESSOR::OnPm4IbCacheEndFrame();
 
   // Advance the present-frame counter shown in the log prefix.
   logging::IncrementFrameNumber();
@@ -955,6 +1279,9 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_WAIT_REG_MEM(
     value_ptr = &kNonexistentRegisterValue;
   }
   const volatile uint32_t& value_ref = *value_ptr;
+  if (is_memory) {
+    COMMAND_PROCESSOR::AwaitHeldSignalsWriting(poll_reg_addr & ~uint32_t(0x3));
+  }
 
   bool matched = false;
   // Sleep before the next re-check with wait_reg_mem_backoff.
@@ -967,6 +1294,11 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_WAIT_REG_MEM(
   uint64_t log_begin_ns = 0;
   bool first_check = true;
   uint32_t value;
+  // The vblank probe: when this wait started, if it had to wait at all.
+  uint64_t probe_begin_ns = 0;
+  uint32_t probe_begin_value = 0;
+  uint32_t probe_begin_counter = 0;
+  bool probe_pulled = false;
 
   do {
     value = value_ref;
@@ -1003,6 +1335,13 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_WAIT_REG_MEM(
                                                          : "register wait")) {
         continue;
       }
+      if (COMMAND_PROCESSOR::has_held_guest_signals()) {
+        size_t held_before = held_guest_signals_.size();
+        COMMAND_PROCESSOR::SubmitHeldSignals();
+        if (held_guest_signals_.size() != held_before) {
+          continue;
+        }
+      }
       if (!unmet_begin_ns) {
         unmet_begin_ns = COMMAND_PROCESSOR::FrameWaitBegin();
       }
@@ -1015,6 +1354,17 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_WAIT_REG_MEM(
         }
       }
       first_check = false;
+      // The guest vblank pull: a late frame waiting on its flip flag (asked
+      // again at each poll: it can become due while it waits).
+      if (!probe_pulled && VblankPullDue(poll_reg_addr, is_memory)) {
+        graphics_system_->RequestVblankPull();
+        probe_pulled = true;
+      }
+      if (!probe_begin_ns) {
+        probe_begin_ns = VblankProbeNowNs();
+        probe_begin_value = value;
+        probe_begin_counter = counter_;
+      }
       // Wait using the duration specified by the guest.
       if (wait >= 0x100) {
         PrepareForWait();
@@ -1056,6 +1406,9 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_WAIT_REG_MEM(
     }
   } while (!matched);
 
+  if (probe_begin_ns) {
+    COMMAND_PROCESSOR::ResetStrictZpdIdleTimer();
+  }
   if (unmet_begin_ns) {
     COMMAND_PROCESSOR::FrameStatsEndWaitRegMem(unmet_begin_ns);
   }
@@ -1069,6 +1422,11 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_WAIT_REG_MEM(
         (COMMAND_PROCESSOR::FrameStatsNow() - log_begin_ns) / 1000,
         read_ptr_index_, write_ptr_index_.load(std::memory_order_relaxed),
         is_memory ? COMMAND_PROCESSOR::WrmWriterTake() : std::string());
+  }
+  if (probe_begin_ns) {
+    VblankProbeWait(poll_reg_addr, is_memory, probe_begin_ns, wait_info, ref,
+                    mask, probe_begin_value, value_ref, probe_begin_counter,
+                    probe_pulled);
   }
   return true;
 }
@@ -1186,6 +1544,7 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_COND_WRITE(
     // Memory.
     auto endianness = static_cast<xenos::Endian>(poll_reg_addr & 0x3);
     poll_reg_addr &= ~0x3;
+    COMMAND_PROCESSOR::AwaitHeldSignalsWriting(poll_reg_addr);
     trace_writer_.WriteMemoryRead(CpuToGpu(poll_reg_addr), 4);
     value = xe::load<uint32_t>(memory_->TranslatePhysical(poll_reg_addr));
     value = GpuSwap(value, endianness);
@@ -1249,6 +1608,7 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_EVENT_WRITE(
     address &= ~0x3;
     uint32_t data_value = GpuSwap(value, endianness);
     uint8_t* write_destination = memory_->TranslatePhysical(address);
+    uint32_t write_physical_address = address;
     if (address > 0x1FFFFFFF) {
       uint32_t writeback_base =
           register_file_->values[XE_GPU_REG_WRITEBACK_START];
@@ -1258,9 +1618,11 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_EVENT_WRITE(
       if (writeback_base != 0 && writeback_offset < writeback_size) {
         write_destination =
             memory_->TranslateVirtual(0x7F000000 + writeback_offset);
+        write_physical_address = writeback_offset;
       }
     }
-    xe::store(write_destination, data_value);
+    COMMAND_PROCESSOR::WriteGuestFence(write_destination,
+                                       write_physical_address, data_value);
     trace_writer_.WriteMemoryWrite(CpuToGpu(address), 4);
     NotifyGuestGpuProgress();
   } else {
@@ -1307,6 +1669,7 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_EVENT_WRITE_SHD(
   address &= ~0x3;
   data_value = GpuSwap(data_value, endianness);
   uint8_t* write_destination = memory_->TranslatePhysical(address);
+  uint32_t write_physical_address = address;
   if (address > 0x1FFFFFFF) {
     uint32_t writeback_base =
         register_file_->values[XE_GPU_REG_WRITEBACK_START];
@@ -1317,9 +1680,11 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_EVENT_WRITE_SHD(
     if (writeback_base != 0 && writeback_offset < writeback_size) {
       write_destination =
           memory_->TranslateVirtual(0x7F000000 + writeback_offset);
+      write_physical_address = writeback_offset;
     }
   }
-  xe::store(write_destination, data_value);
+  COMMAND_PROCESSOR::WriteGuestFence(write_destination, write_physical_address,
+                                     data_value);
   trace_writer_.WriteMemoryWrite(CpuToGpu(address), 4);
   NotifyGuestGpuProgress();
   return true;
@@ -1596,14 +1961,26 @@ bool COMMAND_PROCESSOR::ExecutePacketType3Draw(
   }
 
   // merge_tiling_bands: draws of an earlier band aren't repeated.
-  if (draw_succeeded && XE_UNLIKELY(tiling_band_ >= 0) &&
+  if (draw_succeeded &&
+      XE_UNLIKELY(tiling_band_ >= 0 || tiling_band_select_dirty_) &&
       !COMMAND_PROCESSOR::PrepareTilingBandDraw()) {
+    ++guest_sync_count_;
+    return true;
+  }
+
+  if (draw_succeeded &&
+      !COMMAND_PROCESSOR::PrepareVIZDraw(viz_query_condition)) {
+    ++guest_sync_count_;
     return true;
   }
 
   if (draw_succeeded) {
     auto viz_query = register_file_->Get<reg::PA_SC_VIZ_QUERY>();
-    if (!(viz_query.viz_query_ena && viz_query.kill_pix_post_hi_z)) {
+    if (viz_query.viz_query_ena && viz_query.kill_pix_post_hi_z &&
+        !cvars::occlusion_query_viz) {
+      // Not issued, but a title could still wait for exports with such a draw.
+      ++guest_sync_count_;
+    } else {
       // TODO(Triang3l): Don't drop the draw call completely if the vertex
       // shader has memexport.
       // TODO(Triang3l || JoelLinn): Handle this properly in the render
@@ -1831,8 +2208,19 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_IM_LOAD(uint32_t packet,
   }
 
   trace_writer_.WriteMemoryRead(CpuToGpu(addr), size_dwords * 4);
-  auto shader = COMMAND_PROCESSOR::LoadShader(
-      shader_type, memory_->TranslatePhysical<uint32_t*>(addr), size_dwords);
+  const uint32_t* host_shader_ptr = memory_->TranslatePhysical<uint32_t*>(addr);
+  Shader* shader = [&]<typename Cp>(Cp* cp) -> Shader* {
+    if constexpr (requires(Cp& c, xenos::ShaderType st, uint32_t guest_addr,
+                           const uint32_t* host_ptr, uint32_t dwords) {
+                    c.LoadShaderFromGuestAddress(st, guest_addr, host_ptr,
+                                                 dwords);
+                  }) {
+      return cp->LoadShaderFromGuestAddress(shader_type, addr, host_shader_ptr,
+                                            size_dwords);
+    } else {
+      return cp->LoadShader(shader_type, host_shader_ptr, size_dwords);
+    }
+  }(this);
   switch (shader_type) {
     case xenos::ShaderType::kVertex:
       active_vertex_shader_ = shader;
@@ -1928,14 +2316,16 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_VIZ_QUERY(
     // On hardware this clears the internal state of the scan converter (which
     // is different to the register)
     COMMAND_PROCESSOR::WriteEventInitiator(VIZQUERY_START);
+    COMMAND_PROCESSOR::BeginVIZQuery(id);
     // XELOGGPU("Begin viz query ID {:02X}", id);
   } else {
     // end the viz query
     COMMAND_PROCESSOR::WriteEventInitiator(VIZQUERY_END);
     // XELOGGPU("End viz query ID {:02X}", id);
     // The scan converter writes the internal result back to the register here.
-    // We just fake it and say it was visible in case it is read back.
-    if (id < 32) {
+    if (cvars::occlusion_query_viz) {
+      COMMAND_PROCESSOR::EndVIZQuery(id);
+    } else if (id < 32) {
       register_file_->values[XE_GPU_REG_PA_SC_VIZ_QUERY_STATUS_0] |= uint32_t(1)
                                                                      << id;
     } else {
@@ -1993,11 +2383,17 @@ uint32_t COMMAND_PROCESSOR::ExecutePrimaryBuffer(uint32_t read_index,
   const uint32_t writeback_stride =
       read_ptr_update_freq_ * uint32_t(sizeof(uint32_t));
   uint32_t remaining_at_writeback = remaining;
+  uint32_t result_read_index = write_index;
   do {
     if (!COMMAND_PROCESSOR::ExecutePacket()) {
       // This probably should be fatal - but we're going to continue anyways.
       XELOGE("**** PRIMARY RINGBUFFER: Failed to execute packet.");
+      COMMAND_PROCESSOR::LogUnexecutablePacket(true);
       assert_always();
+      break;
+    }
+    if (XE_UNLIKELY(COMMAND_PROCESSOR::ShouldYieldForMarkPause())) {
+      result_read_index = uint32_t(reader_.read_offset() / sizeof(uint32_t));
       break;
     }
     remaining = GetCurrentRingReadCount();
@@ -2005,6 +2401,7 @@ uint32_t COMMAND_PROCESSOR::ExecutePrimaryBuffer(uint32_t read_index,
     // the end of the burst, and then there is nothing honest to publish.
     if (writeback_stride && remaining <= remaining_at_writeback &&
         remaining_at_writeback - remaining >= writeback_stride) {
+      COMMAND_PROCESSOR::PerformCompletedHeldSignals();
       // Re-read the target, the guest can re-point or disable the write-back
       // from its own thread while we are draining.
       uint32_t writeback_ptr = read_ptr_writeback_ptr_;
@@ -2028,7 +2425,7 @@ uint32_t COMMAND_PROCESSOR::ExecutePrimaryBuffer(uint32_t read_index,
   trace_writer_.WritePrimaryBufferEnd();
 
   reader_ = old_reader;
-  return write_index;
+  return result_read_index;
 }
 
 void COMMAND_PROCESSOR::ExecutePacket(uint32_t ptr, uint32_t count) {

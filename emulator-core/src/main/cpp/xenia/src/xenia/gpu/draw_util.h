@@ -123,6 +123,10 @@ bool IsRasterizationPotentiallyDone(const RegisterFile& regs,
 // calculations related to host MSAA, in 1/16th of a pixel.
 extern const int8_t kD3D10StandardSamplePositions2x[2][2];
 extern const int8_t kD3D10StandardSamplePositions4x[4][2];
+// Xenos hardware sample positions (in 1/16th of a pixel from pixel center,
+// guest sample order) used with VK_EXT_sample_locations (BUG-21 / #1271).
+extern const int8_t kXenosSamplePositions2x[2][2];
+extern const int8_t kXenosSamplePositions4x[4][2];
 
 reg::RB_DEPTHCONTROL GetNormalizedDepthControl(const RegisterFile& regs);
 
@@ -249,7 +253,8 @@ struct HostDepthPolygonOffset {
 bool GetHostDepthPolygonOffsetIfNeeded(
     const RegisterFile& regs, bool primitive_polygonal,
     reg::RB_DEPTHCONTROL normalized_depth_control,
-    uint32_t normalized_color_mask, HostDepthPolygonOffset& polygon_offset_out);
+    uint32_t normalized_color_mask, HostDepthPolygonOffset& polygon_offset_out,
+    bool force_unorm_fallback = false);
 
 // For hosts not supporting separate front and back polygon offsets, returns the
 // polygon offset for the face which likely needs the offset the most (and that
@@ -625,6 +630,12 @@ struct ResolveCopyShaderInfo {
 extern const ResolveCopyShaderInfo
     resolve_copy_shader_info[size_t(ResolveCopyShaderIndex::kCount)];
 
+void GetResolveCopyShaderGroupCount(ResolveCopyShaderIndex shader,
+                                    uint32_t width, uint32_t height,
+                                    bool prefer_64x1_workgroup,
+                                    uint32_t& group_count_x_out,
+                                    uint32_t& group_count_y_out);
+
 struct ResolveCopyShaderConstants {
   // When the destination base is not needed (not binding the entire shared
   // memory buffer - with resoluion scaling, for instance), only the
@@ -731,7 +742,7 @@ struct ResolveInfo {
   ResolveCopyShaderIndex GetCopyShader(
       uint32_t draw_resolution_scale_x, uint32_t draw_resolution_scale_y,
       ResolveCopyShaderConstants& constants_out, uint32_t& group_count_x_out,
-      uint32_t& group_count_y_out) const;
+      uint32_t& group_count_y_out, bool prefer_64x1_workgroup = false) const;
 
   bool IsClearingDepth() const {
     return rb_copy_control.depth_clear_enable != 0;

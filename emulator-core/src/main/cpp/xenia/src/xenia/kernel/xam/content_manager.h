@@ -10,19 +10,90 @@
 #ifndef XENIA_KERNEL_XAM_CONTENT_MANAGER_H_
 #define XENIA_KERNEL_XAM_CONTENT_MANAGER_H_
 
+#include <filesystem>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "xenia/xbox.h"
+
+namespace xe {
+namespace kernel {
+namespace xam {
+
+// Splits a ';'-delimited list of loose content directories, ignoring empty
+// segments.
+inline std::vector<std::string> ParseLooseDirList(std::string_view list) {
+  std::vector<std::string> dirs;
+  for (size_t start = 0; start <= list.size();) {
+    size_t end = list.find(';', start);
+    if (end == std::string_view::npos) {
+      end = list.size();
+    }
+    if (end > start) {
+      dirs.emplace_back(list.substr(start, end - start));
+    }
+    start = end + 1;
+  }
+  return dirs;
+}
+
+// Only title updates and DLC may be mounted read-only from loose directories;
+// saved games and profile data are never loose.
+constexpr bool IsLooseContentType(const XContentType type) {
+  return type == XContentType::kInstaller ||
+         type == XContentType::kMarketplaceContent;
+}
+
+// Picks the root for a content type folder (|relative| = xuid/title_id/type):
+// primary_root always wins when it already has the folder (or on any error);
+// secondary_root is used only when primary lacks it and secondary has a
+// directory there.
+inline const std::filesystem::path& SelectContentRoot(
+    const std::filesystem::path& primary_root,
+    const std::filesystem::path& secondary_root,
+    const std::filesystem::path& relative) {
+  if (secondary_root.empty()) {
+    return primary_root;
+  }
+  std::error_code primary_ec;
+  const bool primary_exists =
+      std::filesystem::exists(primary_root / relative, primary_ec);
+  if (!primary_ec && !primary_exists) {
+    std::error_code secondary_ec;
+    if (std::filesystem::is_directory(secondary_root / relative,
+                                      secondary_ec) &&
+        !secondary_ec) {
+      return secondary_root;
+    }
+  }
+  return primary_root;
+}
+
+// Loose packages are read-only fallbacks consulted only when no installed
+// package exists at the resolved content root and the type is allowlisted.
+constexpr bool ShouldFallbackToLoosePackage(bool installed_exists,
+                                            XContentType content_type) {
+  return !installed_exists && IsLooseContentType(content_type);
+}
+
+}  // namespace xam
+}  // namespace kernel
+}  // namespace xe
+
+#ifndef XENIA_KERNEL_XAM_CONTENT_MANAGER_PURE_LOGIC_ONLY
+
 #include <memory>
 #include <mutex>
-#include <string>
 #include <unordered_map>
 #include <unordered_set>
-#include <vector>
+#include <utility>
 
 #include "xenia/base/memory.h"
 #include "xenia/base/mutex.h"
 #include "xenia/base/string_key.h"
 #include "xenia/base/string_util.h"
 #include "xenia/vfs/entry.h"
-#include "xenia/xbox.h"
 
 namespace xe {
 namespace kernel {
@@ -38,6 +109,10 @@ namespace xam {
 // titles ID
 // TODO: check if actual x360 kernel/xam has a value similar to this
 constexpr uint32_t kCurrentlyRunningTitleId = 0xFFFFFFFF;
+
+// This bit of a content file name's first byte marks content shared under XUID
+// 0, stored under the name without it.
+constexpr uint8_t kSharedContentFileNameBit = 0x80;
 
 struct XCONTENT_DATA {
   be<uint32_t> device_id;         // 0x0 sz:0x4
@@ -197,9 +272,14 @@ static_assert_size(XCONTENT_DATA_INTERNAL, 0x200);
 
 class ContentPackage {
  public:
+  // A disc of a multi-disc package mounts the package's discNNN directory.
+  // root_path is an optional directory inside a container package to link at.
   ContentPackage(KernelState* kernel_state, const std::string_view root_name,
                  const XCONTENT_AGGREGATE_DATA& data,
-                 const std::filesystem::path& package_path);
+                 const std::filesystem::path& package_path,
+                 const std::filesystem::path& mount_path,
+                 bool read_only = false,
+                 const std::string_view root_path = "");
   ~ContentPackage();
 
   void LoadPackageLicenseMask(const std::filesystem::path header_path);
@@ -215,13 +295,26 @@ class ContentPackage {
 
   bool is_mounted() const { return mounted_; }
 
+  bool is_read_only() const { return read_only_; }
+
+  const std::filesystem::path& package_path() const { return package_path_; }
+
+  // Makes the package reachable through its root, once it's mounted and
+  // listed as open.
+  void LinkRoot();
+
  private:
   KernelState* kernel_state_;
   std::string root_name_;
   std::string device_path_;
+  // What the root links to, inside the device.
+  std::string root_target_;
+  std::filesystem::path package_path_;
   XCONTENT_AGGREGATE_DATA content_data_;
   uint32_t license_;
+  bool read_only_ = false;
   bool mounted_ = false;
+  bool linked_ = false;
 };
 
 class ContentManager {
@@ -234,6 +327,15 @@ class ContentManager {
       const uint32_t device_id, const uint64_t xuid, const uint32_t title_id,
       const XContentType content_type) const;
 
+  // The content type folders (and their header folders) only the secondary
+  // root has: each one's path under the hard drive's Content folder, with
+  // guest separators, and its host path.
+  std::vector<std::pair<std::string, std::filesystem::path>>
+  SecondaryTypeFolders() const;
+
+  // Whether a package can be opened by |name|, which FATX has to allow.
+  static bool IsValidPackageFileName(std::string_view name);
+
   std::vector<XCONTENT_AGGREGATE_DATA> ListContentODD(
       const uint32_t device_id, const uint64_t xuid, const uint32_t title_id,
       const XContentType content_type) const;
@@ -242,15 +344,24 @@ class ContentManager {
       const std::string_view root_name, const uint64_t xuid,
       const XCONTENT_AGGREGATE_DATA& data, const uint32_t disc_number = -1);
 
+  // What any request for the content fails with because of its file name.
+  X_RESULT CheckPackageName(const uint64_t xuid,
+                            const XCONTENT_AGGREGATE_DATA& data);
   bool ContentExists(const uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data);
   X_RESULT WriteContentHeaderFile(const uint64_t xuid,
                                   XCONTENT_AGGREGATE_DATA data);
-  X_RESULT ReadContentHeaderFile(const std::string_view file_name,
+  X_RESULT ReadContentHeaderFile(const std::filesystem::path& package_path,
                                  const uint64_t xuid, const uint32_t title_id,
                                  XContentType content_type,
                                  XCONTENT_AGGREGATE_DATA& data) const;
+  // Makes the package without mounting it.
+  X_RESULT CreatePackage(const uint64_t xuid,
+                         const XCONTENT_AGGREGATE_DATA& data);
   X_RESULT CreateContent(const std::string_view root_name, const uint64_t xuid,
                          const XCONTENT_AGGREGATE_DATA& data);
+  // Empties the package but for its thumbnail.
+  X_RESULT TruncateContent(const uint64_t xuid,
+                           const XCONTENT_AGGREGATE_DATA& data);
   X_RESULT OpenContent(const std::string_view root_name, const uint64_t xuid,
                        const XCONTENT_AGGREGATE_DATA& data,
                        uint32_t& content_license,
@@ -265,7 +376,11 @@ class ContentManager {
   X_RESULT DeleteContent(const uint64_t xuid,
                          const XCONTENT_AGGREGATE_DATA& data);
   std::filesystem::path ResolveGameUserContentPath(const uint64_t xuid);
-  bool IsContentOpen(const XCONTENT_AGGREGATE_DATA& data) const;
+  bool IsContentOpen(const std::filesystem::path& package_path) const;
+  // Whether content is open, or being opened, under |root_name|.
+  bool IsRootTaken(const std::string_view root_name) const;
+  // Whether content is mounted under |root_name| (such as "UPDATE").
+  bool IsRootOpen(const std::string_view root_name);
   void CloseOpenedFilesFromContent(const ContentPackage& package);
 
   uint64_t GetContentTotalSpace() const;
@@ -275,12 +390,20 @@ class ContentManager {
   std::filesystem::path ResolvePackageRoot(
       const uint64_t xuid, const uint32_t title_id,
       const XContentType content_type) const;
-  std::filesystem::path ResolvePackagePath(const uint64_t xuid,
-                                           const XCONTENT_AGGREGATE_DATA& data,
-                                           const uint32_t disc_number = -1);
-  std::filesystem::path ResolvePackageHeaderPath(
-      const std::string_view file_name, uint64_t xuid, uint32_t title_id,
-      const XContentType content_type) const;
+  // X_ERROR_INVALID_NAME for a file name the file system refuses and
+  // X_ERROR_PATH_NOT_FOUND for one that names no package.
+  X_RESULT ResolvePackagePath(const uint64_t xuid,
+                              const XCONTENT_AGGREGATE_DATA& data,
+                              std::filesystem::path& path,
+                              const uint32_t disc_number = -1) const;
+
+  // Resolves where a package is read from: primary/secondary content root
+  // first, falling back to read-only loose packages only for allowlisted types.
+  X_RESULT ResolveReadPath(const uint64_t xuid,
+                           const XCONTENT_AGGREGATE_DATA& data,
+                           std::filesystem::path& path,
+                           const uint32_t disc_number = -1,
+                           bool* is_loose = nullptr) const;
 
   std::unordered_set<uint32_t> FindPublisherTitleIds(
       const uint64_t xuid,
@@ -293,20 +416,53 @@ class ContentManager {
   // the global critical region.
   bool UnpackPackageFile(const std::filesystem::path& package_path);
 
+  // The root a content type folder (|relative| to a root, as
+  // xuid/title_id/content_type) is in: the secondary root when only it has the
+  // folder, the content root otherwise.
+  const std::filesystem::path& RootOf(
+      const std::filesystem::path& relative) const;
+  // The roots to list, the content root first.
+  std::vector<std::filesystem::path> Roots() const;
+
+  // Title updates and downloadable content kept as package files in the
+  // folders content_loose_dirs names (such as beside the game), used in place
+  // and read only: listed with the content root's, opened when the content
+  // root has no package of that name.
+  struct LoosePackage {
+    uint32_t title_id;
+    XContentType content_type;
+    std::string file_name;
+    std::u16string display_name;
+    std::filesystem::path path;
+  };
+  const std::vector<LoosePackage>& LoosePackages() const;
+  const LoosePackage* FindLoosePackage(
+      const XCONTENT_AGGREGATE_DATA& data) const;
+
   KernelState* kernel_state_;
   std::filesystem::path root_path_;
+  // Where content type folders moved off the content root are, such as to
+  // removable storage; empty for none.
+  std::filesystem::path secondary_root_path_;
+  // Found on first use; the folders don't change while a game runs.
+  mutable std::once_flag loose_packages_once_;
+  mutable std::vector<LoosePackage> loose_packages_;
 
   // TODO(benvanik): remove use of global lock, it's bad here!
-  xe::global_critical_region global_critical_region_;
+  mutable xe::global_critical_region global_critical_region_;
   // Serializes UnpackPackageFile, and the package files it failed on, which
   // are not tried again this session (each try copies the whole save).
   std::mutex unpack_mutex_;
   std::unordered_set<std::string> unpack_failed_;
   std::unordered_map<string_key_insensitive, ContentPackage*> open_packages_;
+  // Roots whose packages are mounting outside the lock, with the packages.
+  std::unordered_map<string_key_insensitive, std::filesystem::path> opening_;
 };
 
 }  // namespace xam
 }  // namespace kernel
 }  // namespace xe
+
+#endif  // !XENIA_KERNEL_XAM_CONTENT_MANAGER_PURE_LOGIC_ONLY
 
 #endif  // XENIA_KERNEL_XAM_CONTENT_MANAGER_H_

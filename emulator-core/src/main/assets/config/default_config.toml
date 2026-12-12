@@ -2,11 +2,12 @@
 apu = "aaudio"                                    	# Audio system. Use: [any, nop, opensles, aaudio]
 apu_aaudio_buffer_bursts = 4                      	# Depth of the Android audio buffer, in device bursts. Higher rides out emulator slowdowns without dropping audio, at the cost of latency.
 apu_aaudio_log_stats = false                      	# Log Android audio callback statistics (gaps, queue depth, underruns) once a second.
-apu_max_queued_frames = 8                         	# Allows changing max buffered audio frames to reduce audio delay. Lowering this value might cause performance issues. Value range: [4-64]
+apu_max_queued_frames = 12                        	# Allows changing max buffered audio frames to reduce audio delay. Lowering this value might cause performance issues. Value range: [4-64]
+apu_performance_hint = false                      	# Register an ADPF performance hint session over the audio worker and XMA decoder threads so the power HAL holds clocks for the audio deadline.
 enable_xmp = true                                 	# Enables Music Player playback.
 ffmpeg_verbose = false                            	# Verbose FFmpeg output (debug and above)
 mute = false                                      	# Mutes all audio output.
-use_dedicated_xma_thread = true                   	# Enables XMA decoding on separate thread. Disabled should produce better results, but decrease performance a bit.
+use_dedicated_xma_thread = false                  	# Enables XMA decoding on a separate thread. Disabled (default) decodes inline on the kicking thread, eliminating cross-thread futex/wakeup overhead on most titles.
 xma_decoder = "new"                               	# Decoder version used to process XMA audio. Use: [fake, master, old, new]. 'old' has an edge-case stall on some streams; 'new' is the maintained default.
 
 
@@ -268,12 +269,13 @@ log_to_stdout = true                              	# Write log output to stdout
 
 
 [Memory]
+a64_wx_dual_mapping = true                        	# Use W^X dual-mapping (r-xs + rw-s via memfd_create/ASharedMemory) for JIT code cache and guest trampolines after live SELinux probe. Overridable on Android via debug.xendroid.jit_wx=0|1.
 ignore_offset_for_ranged_allocations = false      	# Allows to ignore 4k offset for physical allocations with provided range. Certain titles check if result matches provided lower range.
 mmap_address_high = 8                             	# 1-124
 protect_on_release = false                        	# Protect released memory to prevent accesses.
 protect_zero = true                               	# Protect the zero page from reads and writes.
 scribble_heap = false                             	# Scribble 0xCD into all allocated heap memory.
-writable_executable_memory = true                 	# Allow mapping memory with both write and execute access, for simulating behavior on platforms where that's not supported
+writable_executable_memory = true                 	# Permit RWX fallback when W^X dual-mapping (a64_wx_dual_mapping) is disabled or fails the live SELinux probe.
 
 
 [Profiles]
@@ -286,7 +288,8 @@ logged_profile_slot_3_xuid = ""                   	# XUID of the profile to load
 [Storage]
 cache_root = ""                                   	# Root path for files used to speed up certain parts of the emulator or the game. These files may be persistent, but they can be deleted without major side effects such as progress loss. If empty, the cache folder under the storage root, or, if available, the cache directory preferred for the OS, will be used.
 content_root = ""                                 	# Root path for guest content storage (saves, etc.), or empty to use the content folder under the storage root.
-mount_cache = false                               	# Enable cache mount
+# mount_cache = false                             	# Intentionally omitted so Android auto-mounts cache0:/cache1: when >= 6 GiB free; set explicitly to true or false to override.
+cache_partition_max_mb = 4096                     	# Maximum total size in MiB across per-title VFS cache partitions under cache_root/vfs_cache (LRU eviction at boot; 0 disables quota).
 mount_scratch = false                             	# Enable scratch mount
 storage_root = ""                                 	# Root path for persistent internal data storage (config, etc.), or empty to use the path preferred for the OS, such as the documents folder, or the emulator executable directory if portable.txt is present in it.
 
@@ -326,7 +329,7 @@ internal_display_resolution_y = 720               	# Custom height. See internal
 adrenotools_force_max_clocks = false              	# Custom Driver Force Max Clocks
 turnip_debug = "sysmem"                           	# TU_DEBUG flags for the Turnip (Mesa freedreno) Vulkan driver. 'sysmem' forces untiled rendering, avoiding a class of Adreno GPU hangs (device-loss). Empty leaves TU_DEBUG unset.
 vulkan_allow_present_mode_fifo_relaxed = true     	# When available, allow the relaxed first-in-first-out presentation mode (3rd priority), which causes waiting for host display vertical sync, but may present with tearing if frames don't meet the host display refresh rate.
-vulkan_allow_present_mode_immediate = true        	# When available, allow the immediate presentation mode (1st priority), offering the lowest latency with the possibility of tearing in certain cases, and, depending on the configuration, variable refresh rate.
+vulkan_allow_present_mode_immediate = false       	# When available, allow the immediate presentation mode (1st priority), offering the lowest latency with the possibility of tearing in certain cases, and, depending on the configuration, variable refresh rate. Off by default on Android (#123).
 vulkan_allow_present_mode_mailbox = false         	# When available, allow the mailbox presentation mode (2nd priority), offering low latency without the possibility of tearing.
 vulkan_async_skip_draws = true                   	# Fully asynchronous shader compilation: never wait for pipeline creation at the submission boundary - draws whose pipeline hasn't finished compiling are dropped for that submission (brief pop-in of new objects instead of any wait). When false, the GPU thread waits at the end of each submission so no draw is ever lost. Requires vulkan_pipeline_creation_threads != 0.
 vulkan_avoid_geometry_shaders = true              	# Route guest primitives that would otherwise need a geometry shader through cheaper host paths on tile-based GPUs (Adreno/Turnip), where the GS stage serializes the binning pass. Applies to point sprites (expanded in the vertex shader) and quad lists (expanded on the CPU to a triangle list). Rectangle lists always stay on the geometry shader. Takes effect on emulator restart. Disable for byte-identical pre-optimization (geometry-shader) behavior.

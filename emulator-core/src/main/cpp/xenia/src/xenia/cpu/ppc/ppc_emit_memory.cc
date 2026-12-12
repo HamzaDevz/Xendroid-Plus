@@ -10,11 +10,14 @@
 #include "xenia/cpu/ppc/ppc_emit-private.h"
 
 #include <stddef.h>
+#include <algorithm>
 #include "xenia/base/assert.h"
 #include "xenia/base/cvar.h"
+#include "xenia/base/memory.h"
 #include "xenia/base/platform.h"
 #include "xenia/cpu/ppc/ppc_context.h"
 #include "xenia/cpu/ppc/ppc_hir_builder.h"
+#include "xenia/cpu/ppc/ppc_stack_skew_guard.h"
 
 DEFINE_bool(
     disable_prefetch_and_cachecontrol, true,
@@ -50,6 +53,12 @@ DEFINE_bool(no_reserved_ops, false,
             "load/store impl",
             "CPU");
 
+DEFINE_bool(
+    a64_skip_stack_skew_fixup, true,
+    "Skip the 0xE0000000 physical skew fixup on proven r1 + simm16 stack "
+    "accesses on 16 KB Android devices.",
+    "CPU");
+
 namespace xe {
 namespace cpu {
 namespace ppc {
@@ -58,6 +67,14 @@ namespace ppc {
 using namespace xe::cpu::hir;
 
 using xe::cpu::hir::Value;
+
+inline uint32_t StackSkewLoadStoreFlag(uint32_t ra, int64_t simm) {
+  return (cvars::a64_skip_stack_skew_fixup &&
+          xe::memory::allocation_granularity() > 0x1000 &&
+          IsSafeStackDispAccess(ra, simm, false))
+             ? LOAD_STORE_NO_PHYSICAL_SKEW
+             : 0u;
+}
 
 Value* CalculateEA(PPCHIRBuilder& f, uint32_t ra, uint32_t rb) {
   return f.Add(f.LoadGPR(ra), f.LoadGPR(rb));
@@ -105,8 +122,11 @@ int InstrEmit_lbz(PPCHIRBuilder& f, const InstrData& i) {
     b = f.LoadGPR(i.D.RA);
   }
 
-  Value* offset = f.LoadConstantInt64(XEEXTS16(i.D.DS));
-  Value* rt = f.ZeroExtend(f.LoadOffset(b, offset, INT8_TYPE), INT64_TYPE);
+  const int64_t simm = XEEXTS16(i.D.DS);
+  Value* offset = f.LoadConstantInt64(simm);
+  Value* rt = f.ZeroExtend(
+      f.LoadOffset(b, offset, INT8_TYPE, StackSkewLoadStoreFlag(i.D.RA, simm)),
+      INT64_TYPE);
   f.StoreGPR(i.D.RT, rt);
   return 0;
 }
@@ -116,8 +136,11 @@ int InstrEmit_lbzu(PPCHIRBuilder& f, const InstrData& i) {
   // RT <- i56.0 || MEM(EA, 1)
   // RA <- EA
   Value* ra = f.LoadGPR(i.D.RA);
-  Value* offset = f.LoadConstantInt64(XEEXTS16(i.D.DS));
-  Value* rt = f.ZeroExtend(f.LoadOffset(ra, offset, INT8_TYPE), INT64_TYPE);
+  const int64_t simm = XEEXTS16(i.D.DS);
+  Value* offset = f.LoadConstantInt64(simm);
+  Value* rt = f.ZeroExtend(
+      f.LoadOffset(ra, offset, INT8_TYPE, StackSkewLoadStoreFlag(i.D.RA, simm)),
+      INT64_TYPE);
   f.StoreGPR(i.D.RT, rt);
   StoreEA(f, i.D.RA, f.Add(ra, offset));
   return 0;
@@ -161,9 +184,12 @@ int InstrEmit_lha(PPCHIRBuilder& f, const InstrData& i) {
     b = f.LoadGPR(i.D.RA);
   }
 
-  Value* offset = f.LoadConstantInt64(XEEXTS16(i.D.DS));
-  Value* rt =
-      f.SignExtend(f.ByteSwap(f.LoadOffset(b, offset, INT16_TYPE)), INT64_TYPE);
+  const int64_t simm = XEEXTS16(i.D.DS);
+  Value* offset = f.LoadConstantInt64(simm);
+  Value* rt = f.SignExtend(
+      f.ByteSwap(f.LoadOffset(b, offset, INT16_TYPE,
+                              StackSkewLoadStoreFlag(i.D.RA, simm))),
+      INT64_TYPE);
   f.StoreGPR(i.D.RT, rt);
   return 0;
 }
@@ -173,9 +199,12 @@ int InstrEmit_lhau(PPCHIRBuilder& f, const InstrData& i) {
   // RT <- EXTS(MEM(EA, 2))
   // RA <- EA
   Value* ra = f.LoadGPR(i.D.RA);
-  Value* offset = f.LoadConstantInt64(XEEXTS16(i.D.DS));
-  Value* rt = f.SignExtend(f.ByteSwap(f.LoadOffset(ra, offset, INT16_TYPE)),
-                           INT64_TYPE);
+  const int64_t simm = XEEXTS16(i.D.DS);
+  Value* offset = f.LoadConstantInt64(simm);
+  Value* rt = f.SignExtend(
+      f.ByteSwap(f.LoadOffset(ra, offset, INT16_TYPE,
+                              StackSkewLoadStoreFlag(i.D.RA, simm))),
+      INT64_TYPE);
   f.StoreGPR(i.D.RT, rt);
   StoreEA(f, i.D.RA, f.Add(ra, offset));
   return 0;
@@ -219,9 +248,12 @@ int InstrEmit_lhz(PPCHIRBuilder& f, const InstrData& i) {
     b = f.LoadGPR(i.D.RA);
   }
 
-  Value* offset = f.LoadConstantInt64(XEEXTS16(i.D.DS));
-  Value* rt =
-      f.ZeroExtend(f.ByteSwap(f.LoadOffset(b, offset, INT16_TYPE)), INT64_TYPE);
+  const int64_t simm = XEEXTS16(i.D.DS);
+  Value* offset = f.LoadConstantInt64(simm);
+  Value* rt = f.ZeroExtend(
+      f.ByteSwap(f.LoadOffset(b, offset, INT16_TYPE,
+                              StackSkewLoadStoreFlag(i.D.RA, simm))),
+      INT64_TYPE);
   f.StoreGPR(i.D.RT, rt);
   return 0;
 }
@@ -231,9 +263,12 @@ int InstrEmit_lhzu(PPCHIRBuilder& f, const InstrData& i) {
   // RT <- i48.0 || MEM(EA, 2)
   // RA <- EA
   Value* ra = f.LoadGPR(i.D.RA);
-  Value* offset = f.LoadConstantInt64(XEEXTS16(i.D.DS));
-  Value* rt = f.ZeroExtend(f.ByteSwap(f.LoadOffset(ra, offset, INT16_TYPE)),
-                           INT64_TYPE);
+  const int64_t simm = XEEXTS16(i.D.DS);
+  Value* offset = f.LoadConstantInt64(simm);
+  Value* rt = f.ZeroExtend(
+      f.ByteSwap(f.LoadOffset(ra, offset, INT16_TYPE,
+                              StackSkewLoadStoreFlag(i.D.RA, simm))),
+      INT64_TYPE);
   f.StoreGPR(i.D.RT, rt);
   StoreEA(f, i.D.RA, f.Add(ra, offset));
   return 0;
@@ -277,9 +312,12 @@ int InstrEmit_lwa(PPCHIRBuilder& f, const InstrData& i) {
     b = f.LoadGPR(i.DS.RA);
   }
 
-  Value* offset = f.LoadConstantInt64(XEEXTS16(i.DS.DS << 2));
-  Value* rt =
-      f.SignExtend(f.ByteSwap(f.LoadOffset(b, offset, INT32_TYPE)), INT64_TYPE);
+  const int64_t simm = XEEXTS16(i.DS.DS << 2);
+  Value* offset = f.LoadConstantInt64(simm);
+  Value* rt = f.SignExtend(
+      f.ByteSwap(f.LoadOffset(b, offset, INT32_TYPE,
+                              StackSkewLoadStoreFlag(i.DS.RA, simm))),
+      INT64_TYPE);
   f.StoreGPR(i.DS.RT, rt);
   return 0;
 }
@@ -322,9 +360,12 @@ int InstrEmit_lwz(PPCHIRBuilder& f, const InstrData& i) {
     b = f.LoadGPR(i.D.RA);
   }
 
-  Value* offset = f.LoadConstantInt64(XEEXTS16(i.D.DS));
-  Value* rt =
-      f.ZeroExtend(f.ByteSwap(f.LoadOffset(b, offset, INT32_TYPE)), INT64_TYPE);
+  const int64_t simm = XEEXTS16(i.D.DS);
+  Value* offset = f.LoadConstantInt64(simm);
+  Value* rt = f.ZeroExtend(
+      f.ByteSwap(f.LoadOffset(b, offset, INT32_TYPE,
+                              StackSkewLoadStoreFlag(i.D.RA, simm))),
+      INT64_TYPE);
   f.StoreGPR(i.D.RT, rt);
   return 0;
 }
@@ -334,9 +375,12 @@ int InstrEmit_lwzu(PPCHIRBuilder& f, const InstrData& i) {
   // RT <- i32.0 || MEM(EA, 4)
   // RA <- EA
   Value* ra = f.LoadGPR(i.D.RA);
-  Value* offset = f.LoadConstantInt64(XEEXTS16(i.D.DS));
-  Value* rt = f.ZeroExtend(f.ByteSwap(f.LoadOffset(ra, offset, INT32_TYPE)),
-                           INT64_TYPE);
+  const int64_t simm = XEEXTS16(i.D.DS);
+  Value* offset = f.LoadConstantInt64(simm);
+  Value* rt = f.ZeroExtend(
+      f.ByteSwap(f.LoadOffset(ra, offset, INT32_TYPE,
+                              StackSkewLoadStoreFlag(i.D.RA, simm))),
+      INT64_TYPE);
   f.StoreGPR(i.D.RT, rt);
   StoreEA(f, i.D.RA, f.Add(ra, offset));
   return 0;
@@ -380,8 +424,10 @@ int InstrEmit_ld(PPCHIRBuilder& f, const InstrData& i) {
     b = f.LoadGPR(i.DS.RA);
   }
 
-  Value* offset = f.LoadConstantInt64(XEEXTS16(i.DS.DS << 2));
-  Value* rt = f.ByteSwap(f.LoadOffset(b, offset, INT64_TYPE));
+  const int64_t simm = XEEXTS16(i.DS.DS << 2);
+  Value* offset = f.LoadConstantInt64(simm);
+  Value* rt = f.ByteSwap(f.LoadOffset(b, offset, INT64_TYPE,
+                                      StackSkewLoadStoreFlag(i.DS.RA, simm)));
   f.StoreGPR(i.DS.RT, rt);
   return 0;
 }
@@ -390,8 +436,10 @@ int InstrEmit_ldu(PPCHIRBuilder& f, const InstrData& i) {
   // EA <- (RA) + EXTS(DS || 0b00)
   // RT <- MEM(EA, 8)
   // RA <- EA
-  Value* ea = CalculateEA_i(f, i.DS.RA, XEEXTS16(i.DS.DS << 2));
-  Value* rt = f.ByteSwap(f.Load(ea, INT64_TYPE));
+  const int64_t simm = XEEXTS16(i.DS.DS << 2);
+  Value* ea = CalculateEA_i(f, i.DS.RA, static_cast<uint64_t>(simm));
+  Value* rt = f.ByteSwap(
+      f.Load(ea, INT64_TYPE, StackSkewLoadStoreFlag(i.DS.RA, simm)));
   f.StoreGPR(i.DS.RT, rt);
   StoreEA(f, i.DS.RA, ea);
   return 0;
@@ -437,8 +485,10 @@ int InstrEmit_stb(PPCHIRBuilder& f, const InstrData& i) {
     b = f.LoadGPR(i.D.RA);
   }
 
-  Value* offset = f.LoadConstantInt64(XEEXTS16(i.D.DS));
-  f.StoreOffset(b, offset, f.Truncate(f.LoadGPR(i.D.RT), INT8_TYPE));
+  const int64_t simm = XEEXTS16(i.D.DS);
+  Value* offset = f.LoadConstantInt64(simm);
+  f.StoreOffset(b, offset, f.Truncate(f.LoadGPR(i.D.RT), INT8_TYPE),
+                StackSkewLoadStoreFlag(i.D.RA, simm));
   return 0;
 }
 
@@ -446,8 +496,10 @@ int InstrEmit_stbu(PPCHIRBuilder& f, const InstrData& i) {
   // EA <- (RA) + EXTS(D)
   // MEM(EA, 1) <- (RS)[56:63]
   // RA <- EA
-  Value* ea = CalculateEA_i(f, i.D.RA, XEEXTS16(i.D.DS));
-  f.Store(ea, f.Truncate(f.LoadGPR(i.D.RT), INT8_TYPE));
+  const int64_t simm = XEEXTS16(i.D.DS);
+  Value* ea = CalculateEA_i(f, i.D.RA, static_cast<uint64_t>(simm));
+  f.Store(ea, f.Truncate(f.LoadGPR(i.D.RT), INT8_TYPE),
+          StackSkewLoadStoreFlag(i.D.RA, simm));
   StoreEA(f, i.D.RA, ea);
   return 0;
 }
@@ -488,9 +540,11 @@ int InstrEmit_sth(PPCHIRBuilder& f, const InstrData& i) {
     b = f.LoadGPR(i.D.RA);
   }
 
-  Value* offset = f.LoadConstantInt64(XEEXTS16(i.D.DS));
+  const int64_t simm = XEEXTS16(i.D.DS);
+  Value* offset = f.LoadConstantInt64(simm);
   f.StoreOffset(b, offset,
-                f.ByteSwap(f.Truncate(f.LoadGPR(i.D.RT), INT16_TYPE)));
+                f.ByteSwap(f.Truncate(f.LoadGPR(i.D.RT), INT16_TYPE)),
+                StackSkewLoadStoreFlag(i.D.RA, simm));
   return 0;
 }
 
@@ -498,8 +552,10 @@ int InstrEmit_sthu(PPCHIRBuilder& f, const InstrData& i) {
   // EA <- (RA) + EXTS(D)
   // MEM(EA, 2) <- (RS)[48:63]
   // RA <- EA
-  Value* ea = CalculateEA_i(f, i.D.RA, XEEXTS16(i.D.DS));
-  f.Store(ea, f.ByteSwap(f.Truncate(f.LoadGPR(i.D.RT), INT16_TYPE)));
+  const int64_t simm = XEEXTS16(i.D.DS);
+  Value* ea = CalculateEA_i(f, i.D.RA, static_cast<uint64_t>(simm));
+  f.Store(ea, f.ByteSwap(f.Truncate(f.LoadGPR(i.D.RT), INT16_TYPE)),
+          StackSkewLoadStoreFlag(i.D.RA, simm));
   StoreEA(f, i.D.RA, ea);
   return 0;
 }
@@ -539,9 +595,11 @@ int InstrEmit_stw(PPCHIRBuilder& f, const InstrData& i) {
   } else {
     b = f.LoadGPR(i.D.RA);
   }
-  Value* offset = f.LoadConstantInt64(XEEXTS16(i.D.DS));
+  const int64_t simm = XEEXTS16(i.D.DS);
+  Value* offset = f.LoadConstantInt64(simm);
   f.StoreOffset(b, offset,
-                f.ByteSwap(f.Truncate(f.LoadGPR(i.D.RT), INT32_TYPE)));
+                f.ByteSwap(f.Truncate(f.LoadGPR(i.D.RT), INT32_TYPE)),
+                StackSkewLoadStoreFlag(i.D.RA, simm));
 
   return 0;
 }
@@ -554,10 +612,13 @@ int InstrEmit_stmw(PPCHIRBuilder& f, const InstrData& i) {
     b = f.LoadGPR(i.D.RA);
   }
 
+  const int64_t simm = XEEXTS16(i.D.DS);
+  const uint32_t skew_flag = StackSkewLoadStoreFlag(i.D.RA, simm);
   for (uint32_t j = 0; j < 32 - i.D.RT; ++j) {
-    Value* offset = f.LoadConstantInt64(XEEXTS16(i.D.DS) + j * 4);
+    Value* offset = f.LoadConstantInt64(simm + j * 4);
     f.StoreOffset(b, offset,
-                  f.ByteSwap(f.Truncate(f.LoadGPR(i.D.RT + j), INT32_TYPE)));
+                  f.ByteSwap(f.Truncate(f.LoadGPR(i.D.RT + j), INT32_TYPE)),
+                  skew_flag);
   }
   return 0;
 }
@@ -566,8 +627,10 @@ int InstrEmit_stwu(PPCHIRBuilder& f, const InstrData& i) {
   // EA <- (RA) + EXTS(D)
   // MEM(EA, 4) <- (RS)[32:63]
   // RA <- EA
-  Value* ea = CalculateEA_i(f, i.D.RA, XEEXTS16(i.D.DS));
-  f.Store(ea, f.ByteSwap(f.Truncate(f.LoadGPR(i.D.RT), INT32_TYPE)));
+  const int64_t simm = XEEXTS16(i.D.DS);
+  Value* ea = CalculateEA_i(f, i.D.RA, static_cast<uint64_t>(simm));
+  f.Store(ea, f.ByteSwap(f.Truncate(f.LoadGPR(i.D.RT), INT32_TYPE)),
+          StackSkewLoadStoreFlag(i.D.RA, simm));
   StoreEA(f, i.D.RA, ea);
   return 0;
 }
@@ -608,8 +671,10 @@ int InstrEmit_std(PPCHIRBuilder& f, const InstrData& i) {
     b = f.LoadGPR(i.DS.RA);
   }
 
-  Value* offset = f.LoadConstantInt64(XEEXTS16(i.DS.DS << 2));
-  f.StoreOffset(b, offset, f.ByteSwap(f.LoadGPR(i.DS.RT)));
+  const int64_t simm = XEEXTS16(i.DS.DS << 2);
+  Value* offset = f.LoadConstantInt64(simm);
+  f.StoreOffset(b, offset, f.ByteSwap(f.LoadGPR(i.DS.RT)),
+                StackSkewLoadStoreFlag(i.DS.RA, simm));
   return 0;
 }
 
@@ -617,8 +682,10 @@ int InstrEmit_stdu(PPCHIRBuilder& f, const InstrData& i) {
   // EA <- (RA) + EXTS(DS || 0b00)
   // MEM(EA, 8) <- (RS)
   // RA <- EA
-  Value* ea = CalculateEA_i(f, i.DS.RA, XEEXTS16(i.DS.DS << 2));
-  f.Store(ea, f.ByteSwap(f.LoadGPR(i.DS.RT)));
+  const int64_t simm = XEEXTS16(i.DS.DS << 2);
+  Value* ea = CalculateEA_i(f, i.DS.RA, static_cast<uint64_t>(simm));
+  f.Store(ea, f.ByteSwap(f.LoadGPR(i.DS.RT)),
+          StackSkewLoadStoreFlag(i.DS.RA, simm));
   StoreEA(f, i.DS.RA, ea);
   return 0;
 }
@@ -732,38 +799,138 @@ int InstrEmit_lmw(PPCHIRBuilder& f, const InstrData& i) {
     b = f.LoadGPR(i.D.RA);
   }
 
+  const int64_t simm = XEEXTS16(i.D.DS);
+  const uint32_t skew_flag = StackSkewLoadStoreFlag(i.D.RA, simm);
   for (uint32_t j = 0; j < 32 - i.D.RT; ++j) {
     if (i.D.RT + j == i.D.RA) {
       continue;
     }
-    Value* offset = f.LoadConstantInt64(XEEXTS16(i.D.DS) + j * 4);
-    Value* rt = f.ZeroExtend(f.ByteSwap(f.LoadOffset(b, offset, INT32_TYPE)),
-                             INT64_TYPE);
+    Value* offset = f.LoadConstantInt64(simm + j * 4);
+    Value* rt = f.ZeroExtend(
+        f.ByteSwap(f.LoadOffset(b, offset, INT32_TYPE, skew_flag)),
+        INT64_TYPE);
     f.StoreGPR(i.D.RT + j, rt);
   }
   return 0;
 }
 
 // Integer load and store string (A-17)
+// From edge 1969607bb. The string instructions move bytes between memory and
+// the low words of RT, RT+1, ..., wrapping from r31 to r0, high byte first. A
+// load zeroes each register first, so its upper word is cleared and a last
+// partial register is padded with zeros. lswi and stswi take the count from
+// NB (0 means 32), lswx and stswx from XER[25:31]. With a count of 0, stswx
+// stores nothing, but lswx still loads one byte into RT on the console (the
+// books leave RT undefined).
+
+// Moves bytes [offset, offset + size) of the string at ea to or from register
+// (rt + offset / 4) % 32. size is 1 to 4 and offset is a multiple of 4.
+static void MoveStringWord(PPCHIRBuilder& f, bool store, uint32_t rt, Value* ea,
+                           uint32_t offset, uint32_t size) {
+  const uint32_t reg = (rt + offset / 4) % 32;
+  if (size == 4) {
+    Value* address = f.Add(ea, f.LoadConstantUint64(offset));
+    if (store) {
+      f.Store(address, f.ByteSwap(f.Truncate(f.LoadGPR(reg), INT32_TYPE)));
+    } else {
+      f.StoreGPR(reg, f.ZeroExtend(f.ByteSwap(f.Load(address, INT32_TYPE)),
+                                   INT64_TYPE));
+    }
+    return;
+  }
+  Value* rs = store ? f.LoadGPR(reg) : nullptr;
+  Value* v = f.LoadZeroInt64();
+  for (uint32_t b = 0; b < size; ++b) {
+    Value* address = f.Add(ea, f.LoadConstantUint64(offset + b));
+    const int8_t shift = int8_t(24 - b * 8);
+    if (store) {
+      f.Store(address, f.Truncate(f.Shr(rs, shift), INT8_TYPE));
+    } else {
+      v = f.Or(v, f.Shl(f.ZeroExtend(f.Load(address, INT8_TYPE), INT64_TYPE),
+                        shift));
+    }
+  }
+  if (!store) {
+    f.StoreGPR(reg, v);
+  }
+}
+
+static int InstrEmit_StringImmediate(PPCHIRBuilder& f, const InstrData& i,
+                                     bool store) {
+  // EA <- (RA|0), n <- NB ? NB : 32
+  Value* ea = i.X.RA ? f.LoadGPR(i.X.RA) : f.LoadZeroInt64();
+  const uint32_t n = i.X.RB ? i.X.RB : 32;
+  for (uint32_t offset = 0; offset < n; offset += 4) {
+    MoveStringWord(f, store, i.X.RT, ea, offset, std::min(n - offset, 4u));
+  }
+  return 0;
+}
+
+static int InstrEmit_StringIndexed(PPCHIRBuilder& f, const InstrData& i,
+                                   bool store) {
+  // EA <- (RA|0) + (RB), n <- XER[25:31], at most 127 bytes in 32 registers.
+  // Each whole word is one access, then the 1 to 3 bytes left go one at a
+  // time, so nothing past the string is touched. Each branch starts a block,
+  // so EA and the count are loaded again after one.
+  Label* end = f.NewLabel();
+  Label* tails[32];
+  for (uint32_t j = 0; j < 32; ++j) {
+    const uint32_t offset = j * 4;
+    tails[j] = f.NewLabel();
+    // lswx with a count of 0 goes on to the first tail, which loads one byte.
+    if (store || j) {
+      f.BranchTrue(f.CompareULE(f.LoadXERCount(), f.LoadConstantUint64(offset)),
+                   end);
+    }
+    f.BranchTrue(
+        f.CompareULT(f.LoadXERCount(), f.LoadConstantUint64(offset + 4)),
+        tails[j]);
+    MoveStringWord(f, store, i.X.RT, CalculateEA_0(f, i.X.RA, i.X.RB), offset,
+                   4);
+  }
+  f.Branch(end);
+  for (uint32_t j = 0; j < 32; ++j) {
+    const uint32_t offset = j * 4;
+    f.MarkLabel(tails[j]);
+    // A load zeroes the register with the first byte, then ORs in the others.
+    const uint32_t reg = (i.X.RT + j) % 32;
+    for (uint32_t b = 0; b < 3; ++b) {
+      if (b) {
+        f.BranchTrue(
+            f.CompareULE(f.LoadXERCount(), f.LoadConstantUint64(offset + b)),
+            end);
+      }
+      Value* address = f.Add(CalculateEA_0(f, i.X.RA, i.X.RB),
+                             f.LoadConstantUint64(offset + b));
+      const int8_t shift = int8_t(24 - b * 8);
+      if (store) {
+        f.Store(address, f.Truncate(f.Shr(f.LoadGPR(reg), shift), INT8_TYPE));
+      } else {
+        Value* v =
+            f.Shl(f.ZeroExtend(f.Load(address, INT8_TYPE), INT64_TYPE), shift);
+        f.StoreGPR(reg, b ? f.Or(f.LoadGPR(reg), v) : v);
+      }
+    }
+    f.Branch(end);
+  }
+  f.MarkLabel(end);
+  return 0;
+}
 
 int InstrEmit_lswi(PPCHIRBuilder& f, const InstrData& i) {
-  XEINSTRNOTIMPLEMENTED();
-  return 1;
+  return InstrEmit_StringImmediate(f, i, false);
 }
 
 int InstrEmit_lswx(PPCHIRBuilder& f, const InstrData& i) {
-  XEINSTRNOTIMPLEMENTED();
-  return 1;
+  return InstrEmit_StringIndexed(f, i, false);
 }
 
 int InstrEmit_stswi(PPCHIRBuilder& f, const InstrData& i) {
-  XEINSTRNOTIMPLEMENTED();
-  return 1;
+  return InstrEmit_StringImmediate(f, i, true);
 }
 
 int InstrEmit_stswx(PPCHIRBuilder& f, const InstrData& i) {
-  XEINSTRNOTIMPLEMENTED();
-  return 1;
+  return InstrEmit_StringIndexed(f, i, true);
 }
 
 // Memory synchronization (A-18)
@@ -906,8 +1073,11 @@ int InstrEmit_lfd(PPCHIRBuilder& f, const InstrData& i) {
   //   b <- (RA)
   // EA <- b + EXTS(D)
   // FRT <- MEM(EA, 8)
-  Value* ea = CalculateEA_0_i(f, i.D.RA, XEEXTS16(i.D.DS));
-  Value* rt = f.Cast(f.ByteSwap(f.Load(ea, INT64_TYPE)), FLOAT64_TYPE);
+  const int64_t simm = XEEXTS16(i.D.DS);
+  Value* ea = CalculateEA_0_i(f, i.D.RA, static_cast<uint64_t>(simm));
+  Value* rt = f.Cast(
+      f.ByteSwap(f.Load(ea, INT64_TYPE, StackSkewLoadStoreFlag(i.D.RA, simm))),
+      FLOAT64_TYPE);
   f.StoreFPR(i.D.RT, rt);
   return 0;
 }
@@ -916,8 +1086,11 @@ int InstrEmit_lfdu(PPCHIRBuilder& f, const InstrData& i) {
   // EA <- (RA) + EXTS(D)
   // FRT <- MEM(EA, 8)
   // RA <- EA
-  Value* ea = CalculateEA_i(f, i.D.RA, XEEXTS16(i.D.DS));
-  Value* rt = f.Cast(f.ByteSwap(f.Load(ea, INT64_TYPE)), FLOAT64_TYPE);
+  const int64_t simm = XEEXTS16(i.D.DS);
+  Value* ea = CalculateEA_i(f, i.D.RA, static_cast<uint64_t>(simm));
+  Value* rt = f.Cast(
+      f.ByteSwap(f.Load(ea, INT64_TYPE, StackSkewLoadStoreFlag(i.D.RA, simm))),
+      FLOAT64_TYPE);
   f.StoreFPR(i.D.RT, rt);
   StoreEA(f, i.D.RA, ea);
   return 0;
@@ -1009,8 +1182,11 @@ int InstrEmit_lfs(PPCHIRBuilder& f, const InstrData& i) {
   //   b <- (RA)
   // EA <- b + EXTS(D)
   // FRT <- DOUBLE(MEM(EA, 4))
-  Value* ea = CalculateEA_0_i(f, i.D.RA, XEEXTS16(i.D.DS));
-  Value* rt = UnpackSingleKeepNaN(f, f.ByteSwap(f.Load(ea, INT32_TYPE)));
+  const int64_t simm = XEEXTS16(i.D.DS);
+  Value* ea = CalculateEA_0_i(f, i.D.RA, static_cast<uint64_t>(simm));
+  Value* rt = UnpackSingleKeepNaN(
+      f, f.ByteSwap(
+             f.Load(ea, INT32_TYPE, StackSkewLoadStoreFlag(i.D.RA, simm))));
   f.StoreFPR(i.D.RT, rt);
   return 0;
 }
@@ -1019,8 +1195,11 @@ int InstrEmit_lfsu(PPCHIRBuilder& f, const InstrData& i) {
   // EA <- (RA) + EXTS(D)
   // FRT <- DOUBLE(MEM(EA, 4))
   // RA <- EA
-  Value* ea = CalculateEA_i(f, i.D.RA, XEEXTS16(i.D.DS));
-  Value* rt = UnpackSingleKeepNaN(f, f.ByteSwap(f.Load(ea, INT32_TYPE)));
+  const int64_t simm = XEEXTS16(i.D.DS);
+  Value* ea = CalculateEA_i(f, i.D.RA, static_cast<uint64_t>(simm));
+  Value* rt = UnpackSingleKeepNaN(
+      f, f.ByteSwap(
+             f.Load(ea, INT32_TYPE, StackSkewLoadStoreFlag(i.D.RA, simm))));
   f.StoreFPR(i.D.RT, rt);
   StoreEA(f, i.D.RA, ea);
   return 0;
@@ -1059,8 +1238,10 @@ int InstrEmit_stfd(PPCHIRBuilder& f, const InstrData& i) {
   //   b <- (RA)
   // EA <- b + EXTS(D)
   // MEM(EA, 8) <- (FRS)
-  Value* ea = CalculateEA_0_i(f, i.D.RA, XEEXTS16(i.D.DS));
-  f.Store(ea, f.ByteSwap(f.Cast(f.LoadFPR(i.D.RT), INT64_TYPE)));
+  const int64_t simm = XEEXTS16(i.D.DS);
+  Value* ea = CalculateEA_0_i(f, i.D.RA, static_cast<uint64_t>(simm));
+  f.Store(ea, f.ByteSwap(f.Cast(f.LoadFPR(i.D.RT), INT64_TYPE)),
+          StackSkewLoadStoreFlag(i.D.RA, simm));
   return 0;
 }
 
@@ -1068,8 +1249,10 @@ int InstrEmit_stfdu(PPCHIRBuilder& f, const InstrData& i) {
   // EA <- (RA) + EXTS(D)
   // MEM(EA, 8) <- (FRS)
   // RA <- EA
-  Value* ea = CalculateEA_i(f, i.D.RA, XEEXTS16(i.D.DS));
-  f.Store(ea, f.ByteSwap(f.Cast(f.LoadFPR(i.D.RT), INT64_TYPE)));
+  const int64_t simm = XEEXTS16(i.D.DS);
+  Value* ea = CalculateEA_i(f, i.D.RA, static_cast<uint64_t>(simm));
+  f.Store(ea, f.ByteSwap(f.Cast(f.LoadFPR(i.D.RT), INT64_TYPE)),
+          StackSkewLoadStoreFlag(i.D.RA, simm));
   StoreEA(f, i.D.RA, ea);
   return 0;
 }
@@ -1116,8 +1299,10 @@ int InstrEmit_stfs(PPCHIRBuilder& f, const InstrData& i) {
   //   b <- (RA)
   // EA <- b + EXTS(D)
   // MEM(EA, 4) <- SINGLE(FRS)
-  Value* ea = CalculateEA_0_i(f, i.D.RA, XEEXTS16(i.D.DS));
-  f.Store(ea, f.ByteSwap(PackSingleKeepNaN(f, f.LoadFPR(i.D.RT))));
+  const int64_t simm = XEEXTS16(i.D.DS);
+  Value* ea = CalculateEA_0_i(f, i.D.RA, static_cast<uint64_t>(simm));
+  f.Store(ea, f.ByteSwap(PackSingleKeepNaN(f, f.LoadFPR(i.D.RT))),
+          StackSkewLoadStoreFlag(i.D.RA, simm));
   return 0;
 }
 
@@ -1125,8 +1310,10 @@ int InstrEmit_stfsu(PPCHIRBuilder& f, const InstrData& i) {
   // EA <- (RA) + EXTS(D)
   // MEM(EA, 4) <- SINGLE(FRS)
   // RA <- EA
-  Value* ea = CalculateEA_i(f, i.D.RA, XEEXTS16(i.D.DS));
-  f.Store(ea, f.ByteSwap(PackSingleKeepNaN(f, f.LoadFPR(i.D.RT))));
+  const int64_t simm = XEEXTS16(i.D.DS);
+  Value* ea = CalculateEA_i(f, i.D.RA, static_cast<uint64_t>(simm));
+  f.Store(ea, f.ByteSwap(PackSingleKeepNaN(f, f.LoadFPR(i.D.RT))),
+          StackSkewLoadStoreFlag(i.D.RA, simm));
   StoreEA(f, i.D.RA, ea);
   return 0;
 }

@@ -35,10 +35,14 @@ enum class InGameAction(val kind: RowKind) {
     /** Stretch the picture to the whole screen from the next start (the core's fullscreen stretch). */
     STRETCH(RowKind.TOGGLE),
     EXTERNAL_DISPLAY(RowKind.BUTTON),
+    SECONDARY_DASHBOARD(RowKind.TOGGLE),
     /** 15h: a margin around the picture on a TV that cuts the edges (overscan). */
     TV_MARGIN(RowKind.CYCLE),
     /** U01: the driver the game runs on, against the one selected (read-only). */
     DRIVER_INFO(RowKind.INFO),
+    ZEROFG(RowKind.CHOICE),
+    /** MFG (internal test branch): the ZeroFG multiplier ceiling, x2 / x3 / x4, under the mode. */
+    ZEROFG_MULTIPLIER(RowKind.CYCLE),
     WINFG(RowKind.TOGGLE), WINFG_PRESET(RowKind.CYCLE), LSFG(RowKind.TOGGLE),
     LSFG_MULTIPLIER(RowKind.CYCLE),
     /** 15d: LSFG by an output target (60/90/120/the display) instead of a multiplier by hand. */
@@ -79,7 +83,7 @@ enum class InGameAction(val kind: RowKind) {
     EDIT_TOUCH_LAYOUT(RowKind.BUTTON),
     /** 15c: the game above and the touch controls clear of it: off, at a fold, always. */
     SPLIT_SCREEN(RowKind.CYCLE),
-    CONTROLLER_RUMBLE(RowKind.CYCLE), PHONE_CONTROLLERS(RowKind.BUTTON),
+    CONTROLLER_RUMBLE(RowKind.CYCLE), KEY_MAPPING(RowKind.BUTTON), PHONE_CONTROLLERS(RowKind.BUTTON),
     /** Controller input as it arrives instead of batched to the next frame (an A/B switch). */
     UNBUFFERED_INPUT(RowKind.TOGGLE),
     GYRO_CAMERA(RowKind.TOGGLE),
@@ -88,6 +92,8 @@ enum class InGameAction(val kind: RowKind) {
     GYRO_SENSITIVITY(RowKind.CYCLE), GYRO_CALIBRATE(RowKind.BUTTON),
 
     // Session
+    /** XSAV v3 per-game save states overlay (6 slots with thumbnails and undo). */
+    SAVE_STATES(RowKind.BUTTON),
     VOLUME(RowKind.SLIDER), MUTE(RowKind.TOGGLE),
     /** Round 2: whether opening the menu pauses the game (every game). */
     PAUSE_ON_OPEN(RowKind.TOGGLE),
@@ -102,6 +108,9 @@ enum class InGameAction(val kind: RowKind) {
     SHARE_LOGS(RowKind.BUTTON), RESUME(RowKind.BUTTON), QUIT(RowKind.BUTTON),
     /** The game's picture as it is on screen, without the menu or the HUD, saved to Pictures. */
     SCREENSHOT(RowKind.BUTTON),
+    /** The next frame's GPU commands to a trace (.xtr), for Xenia Edge's trace viewer; only in
+     *  the diagnostic build ([InGameMenuState.frameTrace]). */
+    CAPTURE_FRAME(RowKind.BUTTON),
 
     /** U01: shows or hides the category's advanced options (it stays where it is in the list). */
     MORE_OPTIONS(RowKind.BUTTON),
@@ -115,8 +124,8 @@ val inGamePageGroups: Map<InGamePage, List<MenuGroup>> = mapOf(
     InGamePage.GRAPHICS to listOf(
         MenuGroup(R.string.menu_group_picture, listOf(InGameAction.DISPLAY_MODE, InGameAction.SCALING_EFFECT,
             InGameAction.ANTIALIASING, InGameAction.SHARPNESS, InGameAction.DITHER, InGameAction.COLOR_FILTER, InGameAction.STRETCH)),
-        MenuGroup(R.string.menu_group_tv, listOf(InGameAction.EXTERNAL_DISPLAY, InGameAction.TV_MARGIN)),
-        MenuGroup(R.string.menu_group_frame_generation, listOf(InGameAction.WINFG, InGameAction.WINFG_PRESET, InGameAction.LSFG,
+        MenuGroup(R.string.menu_group_tv, listOf(InGameAction.EXTERNAL_DISPLAY, InGameAction.SECONDARY_DASHBOARD, InGameAction.TV_MARGIN)),
+        MenuGroup(R.string.menu_group_frame_generation, listOf(InGameAction.ZEROFG, InGameAction.ZEROFG_MULTIPLIER, InGameAction.WINFG, InGameAction.WINFG_PRESET, InGameAction.LSFG,
             InGameAction.LSFG_MULTIPLIER, InGameAction.LSFG_TARGET, InGameAction.IMPORT_LSFG_DLL, InGameAction.CLEAR_LSFG_CACHE)),
         MenuGroup(R.string.menu_group_driver, listOf(InGameAction.DRIVER_INFO)),
     ),
@@ -135,16 +144,18 @@ val inGamePageGroups: Map<InGamePage, List<MenuGroup>> = mapOf(
     InGamePage.CONTROLS to listOf(
         MenuGroup(R.string.menu_group_touch, listOf(InGameAction.TOUCH_CONTROLS, InGameAction.CONTROL_STYLE, InGameAction.ADAPTIVE_STICKS,
             InGameAction.TOUCH_CAMERA, InGameAction.EDIT_TOUCH_LAYOUT, InGameAction.SPLIT_SCREEN)),
-        MenuGroup(R.string.menu_group_controllers, listOf(InGameAction.CONTROLLER_RUMBLE, InGameAction.PHONE_CONTROLLERS,
-            InGameAction.UNBUFFERED_INPUT)),
+        MenuGroup(R.string.menu_group_controllers, listOf(InGameAction.CONTROLLER_RUMBLE, InGameAction.KEY_MAPPING,
+            InGameAction.PHONE_CONTROLLERS, InGameAction.UNBUFFERED_INPUT)),
         MenuGroup(R.string.menu_group_gyro, listOf(InGameAction.GYRO_CAMERA, InGameAction.GYRO_AIM, InGameAction.GYRO_SENSITIVITY,
             InGameAction.GYRO_CALIBRATE)),
     ),
     InGamePage.SESSION to listOf(
+        MenuGroup(R.string.menu_group_save_states, listOf(InGameAction.SAVE_STATES)),
         MenuGroup(R.string.menu_group_sound, listOf(InGameAction.VOLUME, InGameAction.MUTE)),
         MenuGroup(R.string.menu_group_game_changes, listOf(InGameAction.AUTO_SAVE, InGameAction.UNDO_SESSION, InGameAction.MAKE_GLOBAL)),
         MenuGroup(R.string.menu_group_menu, listOf(InGameAction.PAUSE_ON_OPEN)),
-        MenuGroup(R.string.menu_group_session, listOf(InGameAction.SCREENSHOT, InGameAction.MARK_SCENE, InGameAction.SHARE_LOGS,
+        MenuGroup(R.string.menu_group_session, listOf(InGameAction.SCREENSHOT, InGameAction.CAPTURE_FRAME,
+            InGameAction.MARK_SCENE, InGameAction.SHARE_LOGS,
             InGameAction.RESUME, InGameAction.QUIT)),
     ),
 )
@@ -184,6 +195,8 @@ data class InGameMenuState(
     val logSelection: Int = 0,
     /** Developer interface (L02); Player hides [developerActions]. */
     val developer: Boolean = true,
+    /** The core has the GPU trace writer (the diagnostic build); otherwise no [InGameAction.CAPTURE_FRAME]. */
+    val frameTrace: Boolean = false,
     /** U01: categories whose "More options" are open. */
     val advanced: Set<InGamePage> = emptySet(),
     /** Round 2: the chip under the controller's cursor in a [RowKind.MULTI] row. */
@@ -193,7 +206,7 @@ data class InGameMenuState(
      *  their groups, then [InGameAction.MORE_OPTIONS] when the category has advanced ones, then
      *  those (still in their groups) when open. */
     fun actions(page: InGamePage = this.page): List<InGameAction> {
-        val shown = inGamePageActions.getValue(page).filter { developer || it !in developerActions }
+        val shown = inGamePageActions.getValue(page).filter(::isShown)
         val (more, common) = shown.partition { it in advancedActions }
         if (more.isEmpty()) return common
         return common + InGameAction.MORE_OPTIONS + if (page in advanced) more else emptyList()
@@ -201,7 +214,10 @@ data class InGameMenuState(
 
     /** How many advanced options the category holds (for the "More options" label). */
     fun advancedCount(page: InGamePage = this.page): Int =
-        inGamePageActions.getValue(page).count { it in advancedActions && (developer || it !in developerActions) }
+        inGamePageActions.getValue(page).count { it in advancedActions && isShown(it) }
+
+    private fun isShown(action: InGameAction): Boolean =
+        (developer || action !in developerActions) && (frameTrace || action != InGameAction.CAPTURE_FRAME)
 
     /** Opens or closes the category's advanced options; the toggle keeps its place and selection. */
     fun toggleAdvanced(): InGameMenuState {
@@ -210,10 +226,17 @@ data class InGameMenuState(
     }
 
     val selected: Int
-        get() = if (confirmingQuit) confirmationSelection else if (logPicker) logSelection else selections[page.ordinal]
+        get() = when {
+            confirmingQuit -> confirmationSelection.coerceIn(0, 1)
+            logPicker -> logSelection.coerceIn(0, logCount.coerceAtLeast(0) + 1)
+            else -> {
+                val maxIdx = (actions().size - 1).coerceAtLeast(0)
+                selections[page.ordinal].coerceIn(0, maxIdx)
+            }
+        }
 
     val count: Int
-        get() = if (confirmingQuit) 2 else if (logPicker) logCount + 2 else actions().size
+        get() = if (confirmingQuit) 2 else if (logPicker) (logCount.coerceAtLeast(0) + 2) else actions().size
 
     val action: InGameAction?
         get() = if (confirmingQuit || logPicker) null else actions().getOrNull(selected)
@@ -226,19 +249,28 @@ data class InGameMenuState(
     fun changePage(delta: Int): InGameMenuState {
         if (confirmingQuit || logPicker) return this
         val pages = InGamePage.entries
-        return copy(page = pages[(page.ordinal + delta + pages.size) % pages.size], chip = 0)
+        return copy(page = pages[Math.floorMod(page.ordinal + delta, pages.size)], chip = 0)
+    }
+
+    /** Switches directly to [target] unless a modal sub-view (quit confirm or log picker) is active. */
+    fun goToPage(target: InGamePage): InGameMenuState {
+        if (confirmingQuit || logPicker) return this
+        return copy(page = target, chip = 0)
     }
 
     fun select(index: Int): InGameMenuState {
         if (confirmingQuit) return copy(confirmationSelection = index.coerceIn(0, 1))
-        if (logPicker) return copy(logSelection = index.coerceIn(0, logCount + 1))
+        if (logPicker) return copy(logSelection = index.coerceIn(0, (logCount.coerceAtLeast(0) + 1)))
         val next = selections.toMutableList()
         next[page.ordinal] = index.coerceIn(0, (count - 1).coerceAtLeast(0))
         return copy(selections = next, chip = if (next[page.ordinal] == selected) chip else 0)
     }
 
-    fun move(delta: Int): InGameMenuState =
-        select((selected + delta % count + count) % count)
+    fun move(delta: Int): InGameMenuState {
+        val n = count
+        if (n <= 0) return this
+        return select(Math.floorMod(selected + delta, n))
+    }
 
     /** A [RowKind.MULTI] row: the controller's cursor to the chip beside ([size] chips in the row). */
     fun moveChip(delta: Int, size: Int): InGameMenuState =
@@ -247,6 +279,6 @@ data class InGameMenuState(
     fun askToQuit(): InGameMenuState = copy(confirmingQuit = true, confirmationSelection = 0)
 
     fun cancelQuit(): InGameMenuState = copy(confirmingQuit = false)
-    fun showLogs(count: Int): InGameMenuState = copy(logPicker = true, logCount = count, logSelection = 0)
+    fun showLogs(count: Int): InGameMenuState = copy(logPicker = true, logCount = count.coerceAtLeast(0), logSelection = 0)
     fun closeLogs(): InGameMenuState = copy(logPicker = false)
 }

@@ -10,6 +10,7 @@
 #ifndef XENIA_CPU_BACKEND_BACKEND_H_
 #define XENIA_CPU_BACKEND_BACKEND_H_
 
+#include <atomic>
 #include <cstddef>
 #include <memory>
 #include <string>
@@ -18,6 +19,7 @@
 #include "xenia/cpu/thread_debug_info.h"
 
 namespace xe {
+class ByteStream;
 namespace cpu {
 class Breakpoint;
 class Function;
@@ -91,6 +93,32 @@ class Backend {
   */
   virtual void DeinitializeBackendContext(void* ctx) {}
   virtual void SetGuestRoundingMode(void* ctx, unsigned int mode) {};
+  virtual bool Save(ByteStream* stream) { return true; }
+  virtual bool Restore(ByteStream* stream) { return true; }
+  virtual bool SaveThreadContext(ByteStream* stream, void* ctx) {
+    return true;
+  }
+  virtual bool RestoreThreadContext(ByteStream* stream, void* ctx) {
+    return true;
+  }
+  virtual uint32_t HostToGuestNestDepth(void* ctx) const { return 0; }
+  virtual bool CapturePureJitStack(
+      void* ctx, std::vector<uint8_t>& out_stack, uint32_t& out_g2h_kind,
+      uint64_t& out_old_h2g_sp,
+      std::vector<uint8_t>* out_reloc_blob = nullptr) const {
+    return false;
+  }
+  virtual bool RelocatePureJitStack(std::vector<uint8_t>& jit_stack,
+                                    uint32_t g2h_kind,
+                                    const std::vector<uint8_t>& reloc_blob) {
+    (void)jit_stack;
+    (void)g2h_kind;
+    (void)reloc_blob;
+    return false;
+  }
+  virtual void ResumePureJitStack(void* ctx, const void* saved_stack,
+                                  size_t saved_stack_size, uint32_t g2h_kind,
+                                  uint64_t old_h2g_sp) {}
   /*
         called by KeSetCurrentStackPointers in xboxkrnl_threading.cc just prior
   to calling XThread::Reenter this is an opportunity for a backend to clear any
@@ -106,6 +134,11 @@ class Backend {
   // compiled to, for a guest that has since written other code there. The
   // thread that wrote the code is rarely the one that runs it.
   virtual void InvalidateDynamicCalls(uint32_t start, uint32_t end) {}
+
+  // Called after guest RAM has been overwritten by a snapshot restore so the
+  // backend can clear per-thread dynamic call / return-site caches and keep
+  // W^X code-cache patch state coherent.
+  virtual void OnPostMemoryRestore(bool dynamic_code_enabled) {}
 
   // Extra stackpoint records for a guest thread that runs on more than one
   // host stack, or null from a backend that keeps none. Swapping exchanges the
@@ -218,6 +251,19 @@ extern void (*preempt_yield_handler)(void* raw_context);
 // the same dispatch thread, which only a fiber yield can let run. Returns
 // whether another fiber ran (false: nothing else was runnable).
 extern bool (*spin_backoff_yield_handler)(void* raw_context);
+
+// Where a stwcx. helper touches guest memory while it holds the granule claim,
+// and the exit that fails it without publishing again.
+struct ReservedStoreFaultSite {
+  uint64_t first_access;
+  uint64_t last_access;
+  uint64_t fail;
+};
+
+// lwarx on a granule a stwcx. has claimed waits a bounded time for the publish,
+// then yields the host thread in case the claimer was preempted. Returns the
+// generation last read, still odd if the claim outlasted the wait.
+uint32_t AwaitReserveGranule(const std::atomic<uint32_t>& granule);
 
 }  // namespace backend
 }  // namespace cpu

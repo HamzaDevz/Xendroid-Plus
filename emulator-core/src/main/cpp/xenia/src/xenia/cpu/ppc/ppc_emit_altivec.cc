@@ -348,7 +348,9 @@ int InstrEmit_vaddfp128(PPCHIRBuilder& f, const InstrData& i) {
 int InstrEmit_vaddsbs(PPCHIRBuilder& f, const InstrData& i) {
   Value* v = f.VectorAdd(f.LoadVR(i.VX.VA), f.LoadVR(i.VX.VB), INT8_TYPE,
                          ARITHMETIC_SATURATE);
-  f.StoreSAT(f.DidSaturate(v));
+  if (f.vscr_sat_observable()) {
+    f.StoreSAT(f.DidSaturate(v));
+  }
   f.StoreVR(i.VX.VD, v);
   return 0;
 }
@@ -356,7 +358,9 @@ int InstrEmit_vaddsbs(PPCHIRBuilder& f, const InstrData& i) {
 int InstrEmit_vaddshs(PPCHIRBuilder& f, const InstrData& i) {
   Value* v = f.VectorAdd(f.LoadVR(i.VX.VA), f.LoadVR(i.VX.VB), INT16_TYPE,
                          ARITHMETIC_SATURATE);
-  f.StoreSAT(f.DidSaturate(v));
+  if (f.vscr_sat_observable()) {
+    f.StoreSAT(f.DidSaturate(v));
+  }
   f.StoreVR(i.VX.VD, v);
   return 0;
 }
@@ -364,7 +368,9 @@ int InstrEmit_vaddshs(PPCHIRBuilder& f, const InstrData& i) {
 int InstrEmit_vaddsws(PPCHIRBuilder& f, const InstrData& i) {
   Value* v = f.VectorAdd(f.LoadVR(i.VX.VA), f.LoadVR(i.VX.VB), INT32_TYPE,
                          ARITHMETIC_SATURATE);
-  f.StoreSAT(f.DidSaturate(v));
+  if (f.vscr_sat_observable()) {
+    f.StoreSAT(f.DidSaturate(v));
+  }
   f.StoreVR(i.VX.VD, v);
   return 0;
 }
@@ -379,7 +385,9 @@ int InstrEmit_vaddubm(PPCHIRBuilder& f, const InstrData& i) {
 int InstrEmit_vaddubs(PPCHIRBuilder& f, const InstrData& i) {
   Value* v = f.VectorAdd(f.LoadVR(i.VX.VA), f.LoadVR(i.VX.VB), INT8_TYPE,
                          ARITHMETIC_UNSIGNED | ARITHMETIC_SATURATE);
-  f.StoreSAT(f.DidSaturate(v));
+  if (f.vscr_sat_observable()) {
+    f.StoreSAT(f.DidSaturate(v));
+  }
   f.StoreVR(i.VX.VD, v);
   return 0;
 }
@@ -394,7 +402,9 @@ int InstrEmit_vadduhm(PPCHIRBuilder& f, const InstrData& i) {
 int InstrEmit_vadduhs(PPCHIRBuilder& f, const InstrData& i) {
   Value* v = f.VectorAdd(f.LoadVR(i.VX.VA), f.LoadVR(i.VX.VB), INT16_TYPE,
                          ARITHMETIC_UNSIGNED | ARITHMETIC_SATURATE);
-  f.StoreSAT(f.DidSaturate(v));
+  if (f.vscr_sat_observable()) {
+    f.StoreSAT(f.DidSaturate(v));
+  }
   f.StoreVR(i.VX.VD, v);
   return 0;
 }
@@ -409,7 +419,9 @@ int InstrEmit_vadduwm(PPCHIRBuilder& f, const InstrData& i) {
 int InstrEmit_vadduws(PPCHIRBuilder& f, const InstrData& i) {
   Value* v = f.VectorAdd(f.LoadVR(i.VX.VA), f.LoadVR(i.VX.VB), INT32_TYPE,
                          ARITHMETIC_UNSIGNED | ARITHMETIC_SATURATE);
-  f.StoreSAT(f.DidSaturate(v));
+  if (f.vscr_sat_observable()) {
+    f.StoreSAT(f.DidSaturate(v));
+  }
   f.StoreVR(i.VX.VD, v);
   return 0;
 }
@@ -522,14 +534,27 @@ int InstrEmit_vcuxwfp128(PPCHIRBuilder& f, const InstrData& i) {
   return InstrEmit_vcfux_(f, VX128_3_VD128, VX128_3_VB128, VX128_3_IMM);
 }
 
+// The input of vctsxs and vctuxs, scaled by 2^uimm. Unscaled it's the register
+// itself: all that a multiplication by 1 changes is to quiet NaNs, which
+// convert to 0 either way, and to flush denormals, which truncate to 0.
+static Value* LoadScaledForConvert(PPCHIRBuilder& f, uint32_t vb,
+                                   uint32_t uimm) {
+  Value* v = f.LoadVR(vb);
+  if (uimm) {
+    float fuimm = static_cast<float>(std::exp2(uimm));
+    v = f.Mul(v, f.Splat(f.LoadConstantFloat32(fuimm), VEC128_TYPE));
+  }
+  return v;
+}
+
 int InstrEmit_vctsxs_(PPCHIRBuilder& f, uint32_t vd, uint32_t vb,
                       uint32_t uimm) {
   // (VD) <- int_sat(VB as signed * 2^uimm)
-  float fuimm = static_cast<float>(std::exp2(uimm));
-  Value* v =
-      f.Mul(f.LoadVR(vb), f.Splat(f.LoadConstantFloat32(fuimm), VEC128_TYPE));
+  Value* v = LoadScaledForConvert(f, vb, uimm);
   v = f.VectorConvertF2I(v);
-  f.StoreSAT(f.DidSaturate(v));
+  if (f.vscr_sat_observable()) {
+    f.StoreSAT(f.DidSaturate(v));
+  }
   f.StoreVR(vd, v);
   return 0;
 }
@@ -543,11 +568,11 @@ int InstrEmit_vcfpsxws128(PPCHIRBuilder& f, const InstrData& i) {
 int InstrEmit_vctuxs_(PPCHIRBuilder& f, uint32_t vd, uint32_t vb,
                       uint32_t uimm) {
   // (VD) <- int_sat(VB as unsigned * 2^uimm)
-  float fuimm = static_cast<float>(std::exp2(uimm));
-  Value* v =
-      f.Mul(f.LoadVR(vb), f.Splat(f.LoadConstantFloat32(fuimm), VEC128_TYPE));
+  Value* v = LoadScaledForConvert(f, vb, uimm);
   v = f.VectorConvertF2I(v, ARITHMETIC_UNSIGNED);
-  f.StoreSAT(f.DidSaturate(v));
+  if (f.vscr_sat_observable()) {
+    f.StoreSAT(f.DidSaturate(v));
+  }
   f.StoreVR(vd, v);
   return 0;
 }
@@ -1468,24 +1493,20 @@ int InstrEmit_vsel(PPCHIRBuilder& f, const InstrData& i) {
 int InstrEmit_vsel128(PPCHIRBuilder& f, const InstrData& i) {
   return InstrEmit_vsel_(f, VX128_VD128, VX128_VA128, VX128_VB128, VX128_VD128);
 }
-// chrispy: this is test code for checking whether a game takes advantage of the
-// VSR/VSL undocumented/undefined variable shift behavior
-static void AssertShiftElementsOk(PPCHIRBuilder& f, Value* v) {
-#if 0
-  Value* splatted = f.Splat(f.Extract(v, (uint8_t)0, INT8_TYPE), VEC128_TYPE);
-
-  Value* checkequal = f.Xor(splatted, v);
-  f.DebugBreakTrue(f.IsTrue(checkequal));
-#endif
-}
+// vsl and vsr shift each byte by the low 3 bits of its own byte of VB, taking
+// bits from the byte next to it; the books leave counts that differ undefined,
+// and this is what the console does (edge c3b4393c0, bed6b18e7). Guarded by
+// XE_ARCH_ARM64 so desktop/x64 builds keep their portable fallback (Guard D4).
 int InstrEmit_vsl(PPCHIRBuilder& f, const InstrData& i) {
+#if XE_ARCH_ARM64
+  f.StoreVR(i.VX.VD, f.VectorShlBits(f.LoadVR(i.VX.VA), f.LoadVR(i.VX.VB)));
+#else
   Value* va = f.LoadVR(i.VX.VA);
   Value* vb = f.LoadVR(i.VX.VB);
-
-  AssertShiftElementsOk(f, vb);
   Value* v =
       f.Shl(va, f.And(f.Extract(vb, 15, INT8_TYPE), f.LoadConstantInt8(0b111)));
   f.StoreVR(i.VX.VD, v);
+#endif
   return 0;
 }
 
@@ -1679,14 +1700,15 @@ int InstrEmit_vspltisw128(PPCHIRBuilder& f, const InstrData& i) {
 }
 
 int InstrEmit_vsr(PPCHIRBuilder& f, const InstrData& i) {
+#if XE_ARCH_ARM64
+  f.StoreVR(i.VX.VD, f.VectorShrBits(f.LoadVR(i.VX.VA), f.LoadVR(i.VX.VB)));
+#else
   Value* va = f.LoadVR(i.VX.VA);
   Value* vb = f.LoadVR(i.VX.VB);
-
-  AssertShiftElementsOk(f, vb);
-
   Value* v =
       f.Shr(va, f.And(f.Extract(vb, 15, INT8_TYPE), f.LoadConstantInt8(0b111)));
   f.StoreVR(i.VX.VD, v);
+#endif
   return 0;
 }
 
@@ -1788,7 +1810,9 @@ int InstrEmit_vsubsbs(PPCHIRBuilder& f, const InstrData& i) {
   // (VD) <- clamp(EXTS(VA) + ¬EXTS(VB) + 1, -128, 127)
   Value* v = f.VectorSub(f.LoadVR(i.VX.VA), f.LoadVR(i.VX.VB), INT8_TYPE,
                          ARITHMETIC_SATURATE);
-  f.StoreSAT(f.DidSaturate(v));
+  if (f.vscr_sat_observable()) {
+    f.StoreSAT(f.DidSaturate(v));
+  }
   f.StoreVR(i.VX.VD, v);
   return 0;
 }
@@ -1797,7 +1821,9 @@ int InstrEmit_vsubshs(PPCHIRBuilder& f, const InstrData& i) {
   // (VD) <- clamp(EXTS(VA) + ¬EXTS(VB) + 1, -2^15, 2^15-1)
   Value* v = f.VectorSub(f.LoadVR(i.VX.VA), f.LoadVR(i.VX.VB), INT16_TYPE,
                          ARITHMETIC_SATURATE);
-  f.StoreSAT(f.DidSaturate(v));
+  if (f.vscr_sat_observable()) {
+    f.StoreSAT(f.DidSaturate(v));
+  }
   f.StoreVR(i.VX.VD, v);
   return 0;
 }
@@ -1806,7 +1832,9 @@ int InstrEmit_vsubsws(PPCHIRBuilder& f, const InstrData& i) {
   // (VD) <- clamp(EXTS(VA) + ¬EXTS(VB) + 1, -2^31, 2^31-1)
   Value* v = f.VectorSub(f.LoadVR(i.VX.VA), f.LoadVR(i.VX.VB), INT32_TYPE,
                          ARITHMETIC_SATURATE);
-  f.StoreSAT(f.DidSaturate(v));
+  if (f.vscr_sat_observable()) {
+    f.StoreSAT(f.DidSaturate(v));
+  }
   f.StoreVR(i.VX.VD, v);
   return 0;
 }
@@ -1839,7 +1867,9 @@ int InstrEmit_vsububs(PPCHIRBuilder& f, const InstrData& i) {
   // (VD) <- clamp(EXTZ(VA) + ¬EXTZ(VB) + 1, 0, 256)
   Value* v = f.VectorSub(f.LoadVR(i.VX.VA), f.LoadVR(i.VX.VB), INT8_TYPE,
                          ARITHMETIC_SATURATE | ARITHMETIC_UNSIGNED);
-  f.StoreSAT(f.DidSaturate(v));
+  if (f.vscr_sat_observable()) {
+    f.StoreSAT(f.DidSaturate(v));
+  }
   f.StoreVR(i.VX.VD, v);
   return 0;
 }
@@ -1848,7 +1878,9 @@ int InstrEmit_vsubuhs(PPCHIRBuilder& f, const InstrData& i) {
   // (VD) <- clamp(EXTZ(VA) + ¬EXTZ(VB) + 1, 0, 2^16-1)
   Value* v = f.VectorSub(f.LoadVR(i.VX.VA), f.LoadVR(i.VX.VB), INT16_TYPE,
                          ARITHMETIC_SATURATE | ARITHMETIC_UNSIGNED);
-  f.StoreSAT(f.DidSaturate(v));
+  if (f.vscr_sat_observable()) {
+    f.StoreSAT(f.DidSaturate(v));
+  }
   f.StoreVR(i.VX.VD, v);
   return 0;
 }
@@ -1857,7 +1889,9 @@ int InstrEmit_vsubuws(PPCHIRBuilder& f, const InstrData& i) {
   // (VD) <- clamp(EXTZ(VA) + ¬EXTZ(VB) + 1, 0, 2^32-1)
   Value* v = f.VectorSub(f.LoadVR(i.VX.VA), f.LoadVR(i.VX.VB), INT32_TYPE,
                          ARITHMETIC_SATURATE | ARITHMETIC_UNSIGNED);
-  f.StoreSAT(f.DidSaturate(v));
+  if (f.vscr_sat_observable()) {
+    f.StoreSAT(f.DidSaturate(v));
+  }
   f.StoreVR(i.VX.VD, v);
   return 0;
 }
@@ -1977,7 +2011,9 @@ int InstrEmit_vpkshss_(PPCHIRBuilder& f, uint32_t vd, uint32_t va,
   Value* v = f.Pack(f.LoadVR(va), f.LoadVR(vb),
                     PACK_TYPE_8_IN_16 | PACK_TYPE_IN_SIGNED |
                         PACK_TYPE_OUT_SIGNED | PACK_TYPE_OUT_SATURATE);
-  f.StoreSAT(f.DidSaturate(v));
+  if (f.vscr_sat_observable()) {
+    f.StoreSAT(f.DidSaturate(v));
+  }
   f.StoreVR(vd, v);
   return 0;
 }
@@ -1999,7 +2035,9 @@ int InstrEmit_vpkswss_(PPCHIRBuilder& f, uint32_t vd, uint32_t va,
   Value* v = f.Pack(f.LoadVR(va), f.LoadVR(vb),
                     PACK_TYPE_16_IN_32 | PACK_TYPE_IN_SIGNED |
                         PACK_TYPE_OUT_SIGNED | PACK_TYPE_OUT_SATURATE);
-  f.StoreSAT(f.DidSaturate(v));
+  if (f.vscr_sat_observable()) {
+    f.StoreSAT(f.DidSaturate(v));
+  }
   f.StoreVR(vd, v);
   return 0;
 }
@@ -2021,7 +2059,9 @@ int InstrEmit_vpkswus_(PPCHIRBuilder& f, uint32_t vd, uint32_t va,
   Value* v = f.Pack(f.LoadVR(va), f.LoadVR(vb),
                     PACK_TYPE_16_IN_32 | PACK_TYPE_IN_SIGNED |
                         PACK_TYPE_OUT_UNSIGNED | PACK_TYPE_OUT_SATURATE);
-  f.StoreSAT(f.DidSaturate(v));
+  if (f.vscr_sat_observable()) {
+    f.StoreSAT(f.DidSaturate(v));
+  }
   f.StoreVR(vd, v);
   return 0;
 }
@@ -2063,7 +2103,9 @@ int InstrEmit_vpkuhus_(PPCHIRBuilder& f, uint32_t vd, uint32_t va,
   Value* v = f.Pack(f.LoadVR(va), f.LoadVR(vb),
                     PACK_TYPE_8_IN_16 | PACK_TYPE_IN_UNSIGNED |
                         PACK_TYPE_OUT_UNSIGNED | PACK_TYPE_OUT_SATURATE);
-  f.StoreSAT(f.DidSaturate(v));
+  if (f.vscr_sat_observable()) {
+    f.StoreSAT(f.DidSaturate(v));
+  }
   f.StoreVR(vd, v);
   return 0;
 }
@@ -2085,7 +2127,9 @@ int InstrEmit_vpkshus_(PPCHIRBuilder& f, uint32_t vd, uint32_t va,
   Value* v = f.Pack(f.LoadVR(va), f.LoadVR(vb),
                     PACK_TYPE_8_IN_16 | PACK_TYPE_IN_SIGNED |
                         PACK_TYPE_OUT_UNSIGNED | PACK_TYPE_OUT_SATURATE);
-  f.StoreSAT(f.DidSaturate(v));
+  if (f.vscr_sat_observable()) {
+    f.StoreSAT(f.DidSaturate(v));
+  }
   f.StoreVR(vd, v);
   return 0;
 }
@@ -2127,7 +2171,9 @@ int InstrEmit_vpkuwus_(PPCHIRBuilder& f, uint32_t vd, uint32_t va,
   Value* v = f.Pack(f.LoadVR(va), f.LoadVR(vb),
                     PACK_TYPE_16_IN_32 | PACK_TYPE_IN_UNSIGNED |
                         PACK_TYPE_OUT_UNSIGNED | PACK_TYPE_OUT_SATURATE);
-  f.StoreSAT(f.DidSaturate(v));
+  if (f.vscr_sat_observable()) {
+    f.StoreSAT(f.DidSaturate(v));
+  }
   f.StoreVR(vd, v);
   return 0;
 }
@@ -2138,14 +2184,32 @@ int InstrEmit_vpkuwus128(PPCHIRBuilder& f, const InstrData& i) {
   return InstrEmit_vpkuwus_(f, VX128_VD128, VX128_VA128, VX128_VB128);
 }
 
+int InstrEmit_vupkpx_(PPCHIRBuilder& f, const InstrData& i, uint32_t half) {
+  // Vector Unpack High/Low Pixel (edge 8692ef2bf)
+  // Each 1:5:5:5 halfword becomes a word: the sign bit extended to a byte, then
+  // each 5-bit field zero-extended to a byte. Sign-extending the halfwords to
+  // words gives the first byte, then the fields are shifted into place.
+  Value* v = f.Unpack(f.LoadVR(i.VX.VB), half | PACK_TYPE_16_IN_32 |
+                                             PACK_TYPE_IN_SIGNED |
+                                             PACK_TYPE_OUT_SIGNED);
+  Value* sign = f.And(v, f.LoadConstantVec128(vec128i(0xFF000000)));
+  Value* red =
+      f.And(f.VectorShl(v, f.LoadConstantVec128(vec128i(6)), INT32_TYPE),
+            f.LoadConstantVec128(vec128i(0x001F0000)));
+  Value* green =
+      f.And(f.VectorShl(v, f.LoadConstantVec128(vec128i(3)), INT32_TYPE),
+            f.LoadConstantVec128(vec128i(0x00001F00)));
+  Value* blue = f.And(v, f.LoadConstantVec128(vec128i(0x0000001F)));
+  f.StoreVR(i.VX.VD, f.Or(f.Or(sign, red), f.Or(green, blue)));
+  return 0;
+}
+
 int InstrEmit_vupkhpx(PPCHIRBuilder& f, const InstrData& i) {
-  XEINSTRNOTIMPLEMENTED();
-  return 1;
+  return InstrEmit_vupkpx_(f, i, PACK_TYPE_TO_HI);
 }
 
 int InstrEmit_vupklpx(PPCHIRBuilder& f, const InstrData& i) {
-  XEINSTRNOTIMPLEMENTED();
-  return 1;
+  return InstrEmit_vupkpx_(f, i, PACK_TYPE_TO_LO);
 }
 
 int InstrEmit_vupkhsh_(PPCHIRBuilder& f, uint32_t vd, uint32_t vb) {

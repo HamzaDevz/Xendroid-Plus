@@ -325,8 +325,12 @@ dword_result_t ObReferenceObjectByName_entry(pointer_t<X_ANSI_STRING> name,
   X_STATUS result =
       kernel_state()->object_table()->GetObjectByName(name_str, &handle);
   if (XSUCCEEDED(result)) {
-    return ObReferenceObjectByHandle_entry(handle, object_type_ptr,
-                                           out_object_ptr);
+    result = ObReferenceObjectByHandle_entry(handle, object_type_ptr,
+                                             out_object_ptr);
+    // The reference is ObReferenceObjectByHandle's, not the lookup's.
+    kernel_state()->object_table()->ReleaseHandle(handle);
+  } else if (out_object_ptr.guest_address()) {
+    *out_object_ptr = 0;
   }
 
   return result;
@@ -402,8 +406,33 @@ dword_result_t ObCreateSymbolicLink_entry(pointer_t<X_ANSI_STRING> path_ptr,
   auto target = xe::utf8::canonicalize_guest_path(
       util::TranslateAnsiPath(kernel_memory(), target_ptr));
 
+  // A link to a cache partition reaches the file system on it.
+  if (xe::utf8::equal_case(target, "\\Device\\Harddisk0\\Cache0")) {
+    target = "\\Device\\cache0";
+  } else if (xe::utf8::equal_case(target, "\\Device\\Harddisk0\\Cache1")) {
+    target = "\\Device\\cache1";
+  }
+
   // 4D5307DC expects success.
-  if (kernel_state()->file_system()->FindSymbolicLink(path, target)) {
+  auto global_lock = xe::global_critical_region::Acquire();
+  std::string existing_target;
+  if (kernel_state()->file_system()->FindSymbolicLink(path, existing_target)) {
+    const auto is_cache_target = [](const std::string_view t) {
+      return xe::utf8::equal_case(t, "\\Device\\cache0") ||
+             xe::utf8::equal_case(t, "\\Device\\cache1") ||
+             xe::utf8::equal_case(t, "\\CACHE");
+    };
+    if (xe::utf8::equal_case(path, "cache:") &&
+        is_cache_target(existing_target) && is_cache_target(target)) {
+      if (!xe::utf8::equal_case(existing_target, target)) {
+        kernel_state()->file_system()->UnregisterSymbolicLink(path);
+        if (!kernel_state()->file_system()->RegisterSymbolicLink(path,
+                                                                 target)) {
+          return X_STATUS_UNSUCCESSFUL;
+        }
+      }
+      return X_STATUS_SUCCESS;
+    }
     return X_STATUS_SUCCESS;
   }
 

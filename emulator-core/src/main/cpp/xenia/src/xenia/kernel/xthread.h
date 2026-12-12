@@ -11,6 +11,8 @@
 #define XENIA_KERNEL_XTHREAD_H_
 
 #include <atomic>
+#include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -25,6 +27,7 @@
 #include "xenia/base/threading.h"
 #include "xenia/cpu/thread.h"
 #include "xenia/cpu/thread_state.h"
+#include "xenia/kernel/delay0_backoff.h"
 #include "xenia/kernel/util/native_list.h"
 #include "xenia/kernel/util/xfiletime.h"
 #include "xenia/kernel/xmutant.h"
@@ -388,14 +391,14 @@ class XThread : public XObject, public cpu::Thread {
           bool main_thread = false, uint32_t guest_process = 0);
   ~XThread() override;
 
-  static bool IsInThread(XThread* other);
+  XE_NOINLINE static bool IsInThread(XThread* other);
   static bool IsInThread();
-  static XThread* GetCurrentThread();
+  XE_NOINLINE static XThread* GetCurrentThread();
   // Returns the currently-running thread iff it is a scheduler-managed fiber
   // (guest code on the dispatch host thread), otherwise nullptr. Use this to
   // decide whether a blocking call yields cooperatively or blocks the host
   // thread.
-  static XThread* GetCurrentFiberThread();
+  XE_NOINLINE static XThread* GetCurrentFiberThread();
   static uint32_t GetCurrentThreadHandle();
   static uint32_t GetCurrentThreadId();
 
@@ -412,10 +415,10 @@ class XThread : public XObject, public cpu::Thread {
   bool main_thread() const { return main_thread_; }
   bool is_running() const { return running_; }
 
-  // True for threads that run a host C++ routine (XHostThread) rather than
-  // guest PPC code. These always use a real host thread, never a cooperative
-  // fiber, since they run host loops/blocking and other code dereferences their
-  // thread().
+  // True for threads that run a host C++ routine (XHostThread) on a real host
+  // thread rather than a cooperative fiber, since they run host loops/blocking
+  // and other code dereferences their thread(). An XHostThread created on a
+  // fiber is not one.
   virtual bool is_host_thread() const { return false; }
 
   uint32_t thread_id() const { return thread_id_; }
@@ -426,6 +429,11 @@ class XThread : public XObject, public cpu::Thread {
   X_STATUS Create();
   X_STATUS Exit(int exit_code);
   X_STATUS Terminate(int exit_code);
+
+  // Counts the requests this thread issued that pend on an I/O worker, which
+  // its exit waits for.
+  void AddPostedIo() { posted_io_.fetch_add(1, std::memory_order_relaxed); }
+  void RemovePostedIo() { posted_io_.fetch_sub(1, std::memory_order_release); }
 
   virtual void Execute();
 
@@ -444,6 +452,11 @@ class XThread : public XObject, public cpu::Thread {
   // cooperative scheduler's alertable waits to return USER_APC, the same way a
   // host alertable wait wakes on a queued APC.
   bool HasPendingUserApc();
+
+  // True while a user APC routine runs on this thread.
+  bool in_user_apc() const { return user_apc_depth_ != 0; }
+  void EnterUserApc() { ++user_apc_depth_; }
+  void LeaveUserApc() { --user_apc_depth_; }
 
   int32_t priority() const { return priority_; }
   int32_t QueryPriority();
@@ -473,6 +486,7 @@ class XThread : public XObject, public cpu::Thread {
   uint8_t active_cpu() const;
   void SetActiveCpu(uint8_t cpu_index);
 
+  uint32_t tls_slot_count() const;
   bool GetTLSValue(uint32_t slot, uint32_t* value_out);
   bool SetTLSValue(uint32_t slot, uint32_t value);
 
@@ -581,6 +595,21 @@ class XThread : public XObject, public cpu::Thread {
     user_mode_ = std::move(user_mode);
   }
 
+  // A guest exception dispatch whose handler is running. One whose handler
+  // continued the thread elsewhere instead of returning stays here until the
+  // next dispatch on the thread finds it gone.
+  struct ExceptionDispatch {
+    // Where the handlers run, below the trap frame, and return to, which
+    // unwinding a handler's frame leads to.
+    uint32_t handler_sp;
+    uint32_t handler_return;
+    // Its CONTEXT, EXCEPTION_RECORD and DISPATCHER_CONTEXT in the system heap.
+    uint32_t records;
+  };
+  std::vector<ExceptionDispatch>& exception_dispatches() {
+    return exception_dispatches_;
+  }
+
   // Drops the self reference from Create and any surviving handle. The delete
   // point for a fiber thread, so the caller must ensure it is not executing.
   void ReclaimExited();
@@ -597,7 +626,6 @@ class XThread : public XObject, public cpu::Thread {
     kMultiAll,
     kDelay,
     kFence,
-    kIoOffload,
   };
   // Records the wait shape for diagnostics. Extra handles beyond the array are
   // dropped; the count reported is the real one so truncation stays visible.
@@ -667,8 +695,14 @@ class XThread : public XObject, public cpu::Thread {
     // thread and no quantum is charged.
     bool repoll_preempt = false;
     bool has_run = false;  // diagnostic: dispatched at least once
-    bool forced_preempt_logged =
-        false;  // one forced-preempt warning per thread
+    // Raw host ticks when this thread was linked into a ready list, so a
+    // dispatch can measure how long it waited behind higher priorities.
+    uint64_t ready_since_tick = 0;
+    // Consecutive involuntary preemptions with no wait or voluntary yield in
+    // between. A spinning fiber has no other exit, so this separates one from
+    // a thread that is merely running long.
+    uint32_t unyielded_quanta = 0;
+    bool starved_out_logged = false;  // one starvation warning per thread
     // Set by an external Terminate, exits the fiber at its next
     // ExitIfTerminated check.
     std::atomic<bool> terminate_pending{false};
@@ -693,20 +727,162 @@ class XThread : public XObject, public cpu::Thread {
     XObject* wait_gate_objects[8] = {};
     uint8_t wait_gate_count = 0;
 
-    // Consecutive safepoints that declined to preempt because the guest was at
-    // IRQL >= 2. Bounds the defer so a guest spinning at DISPATCH_LEVEL on a
-    // co-resident holder cannot livelock its dispatch CPU forever.
+    // Safepoints since the last preemption that declined to preempt because the
+    // guest was at IRQL >= 2, as the console defers the dispatch. Bounds the
+    // defer only while guest CPUs share dispatch threads.
     uint32_t preempt_defers_irql = 0;
-    // Same, for holding the global critical region. Diagnostic only - yielding
-    // there would let a co-resident fiber re-enter the recursive lock.
+    // One forced-preemption warning per thread.
+    bool forced_preempt_logged = false;
+    // Consecutive safepoints that declined to preempt while holding the global
+    // critical region. Diagnostic only - yielding there would let a co-resident
+    // fiber re-enter the recursive lock.
     uint32_t preempt_defers_lock = 0;
 
     // guest_yield_sleep_us: NtYieldExecution calls that found nothing else to
     // run, each soon after the last, and the raw tick of the latest.
     uint32_t empty_yield_streak = 0;
     uint64_t empty_yield_tick = 0;
+
+    // Depth of active blocking-I/O / cooperative-wait scopes pinning this
+    // fiber to its current dispatch CPU (links.cpu) so its host TLS pointer
+    // (tpidr_el0) cannot change across RunBlockingIo / BlockCurrentThread (#187).
+    // Guarded by GuestScheduler::lock_; not serialized by XSAV (starts at 0).
+    uint32_t host_cpu_pin_depth = 0;
   };
   SchedulerLinks& scheduler_links() { return scheduler_links_; }
+
+  enum class CheckpointYieldKind : uint32_t {
+    kNone = 0,
+    kPreemptOrSpinYield = 1,
+    kYieldExecution = 2,
+    kDelay = 3,
+    kSingleWait = 4,
+    kMultiWait = 5,
+    kRtlEnterCriticalSection = 6,
+    kSelfSuspend = 7,
+    kIoCompletionWait = 8,
+    kXamGetOverlappedResult = 9,
+    kNetSelect = 10,
+  };
+
+  enum class CheckpointWaitReturnKind : uint32_t {
+    kNtStatus = 0,
+    kWin32Wait = 1,
+    kVoid = 2,
+    kZero = 3,
+  };
+
+  struct CheckpointYieldDescriptor {
+    CheckpointYieldKind kind = CheckpointYieldKind::kNone;
+    CheckpointWaitReturnKind return_kind = CheckpointWaitReturnKind::kNtStatus;
+    uint32_t object_handle = 0;
+    uint32_t wait_reason = 0;
+    uint32_t wait_mode = 0;
+    bool alertable = false;
+    bool is_rtl_sleep = false;
+    bool has_timeout = false;
+    uint64_t deadline_ms = 0;
+    uint64_t remaining_timeout_ms = UINT64_MAX;
+    uint32_t wait_type = 0;
+    uint32_t wait_count = 0;
+    uint32_t wait_handles[64] = {};
+    uint32_t aux_ptr_1 = 0;
+    uint32_t aux_ptr_2 = 0;
+    uint32_t aux_ptr_3 = 0;
+    uint32_t aux_ptr_4 = 0;
+    uint32_t aux_u32_1 = 0;
+  };
+
+  CheckpointYieldDescriptor& checkpoint_yield() { return checkpoint_yield_; }
+  const CheckpointYieldDescriptor& checkpoint_yield() const {
+    return checkpoint_yield_;
+  }
+  uint32_t uncheckpointable_depth() const {
+    return uncheckpointable_depth_.load(std::memory_order_acquire);
+  }
+  void PushUncheckpointable() {
+    uncheckpointable_depth_.fetch_add(1, std::memory_order_acq_rel);
+  }
+  void PopUncheckpointable() {
+    uncheckpointable_depth_.fetch_sub(1, std::memory_order_release);
+  }
+  bool IsCheckpointable() const;
+
+  class ScopedCheckpointYield {
+   public:
+    ScopedCheckpointYield(XThread* thread, CheckpointYieldKind kind,
+                          CheckpointWaitReturnKind return_kind =
+                              CheckpointWaitReturnKind::kNtStatus)
+        : thread_(thread), active_(false) {
+      if (thread_ && thread_->fiber() &&
+          thread_->checkpoint_yield().kind == CheckpointYieldKind::kNone) {
+        auto& d = thread_->checkpoint_yield();
+        d = CheckpointYieldDescriptor{};
+        d.kind = kind;
+        d.return_kind = return_kind;
+        active_ = true;
+      }
+    }
+    ~ScopedCheckpointYield() {
+      if (active_) {
+        thread_->checkpoint_yield() = CheckpointYieldDescriptor{};
+      }
+    }
+    ScopedCheckpointYield(const ScopedCheckpointYield&) = delete;
+    ScopedCheckpointYield& operator=(const ScopedCheckpointYield&) = delete;
+
+   private:
+    XThread* thread_;
+    bool active_;
+  };
+
+  class ScopedUncheckpointableYield {
+   public:
+    explicit ScopedUncheckpointableYield(XThread* thread) : thread_(thread) {
+      if (thread_) {
+        thread_->PushUncheckpointable();
+      }
+    }
+    ~ScopedUncheckpointableYield() {
+      if (thread_) {
+        thread_->PopUncheckpointable();
+      }
+    }
+    ScopedUncheckpointableYield(const ScopedUncheckpointableYield&) = delete;
+    ScopedUncheckpointableYield& operator=(const ScopedUncheckpointableYield&) =
+        delete;
+
+   private:
+    XThread* thread_;
+  };
+
+  void PushHostCpuPin();
+  void PopHostCpuPin();
+
+  // Pins a scheduler-managed fiber to its current host dispatch CPU across
+  // host-blocking / cooperative-wait scopes so tpidr_el0 never changes mid-call
+  // (#187).
+  class ScopedHostCpuPin {
+   public:
+    explicit ScopedHostCpuPin(XThread* thread) : thread_(thread) {
+      if (thread_) {
+        thread_->PushHostCpuPin();
+      }
+    }
+    ~ScopedHostCpuPin() {
+      if (thread_) {
+        thread_->PopHostCpuPin();
+      }
+    }
+    ScopedHostCpuPin(const ScopedHostCpuPin&) = delete;
+    ScopedHostCpuPin& operator=(const ScopedHostCpuPin&) = delete;
+
+   private:
+    XThread* thread_;
+  };
+
+  static uint32_t GetNextThreadId();
+  static void SetNextThreadId(uint32_t next_id);
 
   // A handle a host-side caller can block on until this thread exits. Resolves
   // to the host thread, or (for a fiber-backed thread) its exit event.
@@ -715,6 +891,12 @@ class XThread : public XObject, public cpu::Thread {
   virtual bool Save(ByteStream* stream) override;
   static object_ref<XThread> Restore(KernelState* kernel_state,
                                      ByteStream* stream);
+  bool last_save_jit_stack_relocatable() const {
+    return last_save_jit_stack_relocatable_;
+  }
+  bool has_restored_jit_stack() const { return !restored_jit_stack_.empty(); }
+  bool HasRestoredJitStack() const { return !restored_jit_stack_.empty(); }
+  bool RelocateRestoredJitStack();
 
   // Internal - do not use.
   void AcquireMutantOnStartup(object_ref<XMutant> mutant) {
@@ -723,7 +905,7 @@ class XThread : public XObject, public cpu::Thread {
   // Rebinds the per-host-thread TLS (XThread / cpu::Thread / ThreadState) so
   // |thread| becomes the current guest thread on the calling host thread. Used
   // on each fiber switch by the guest scheduler. Pass nullptr to clear.
-  static void SetCurrentThread(XThread* thread);
+  XE_NOINLINE static void SetCurrentThread(XThread* thread);
   void OnHostThreadExitCleanup();
 
  protected:
@@ -734,6 +916,9 @@ class XThread : public XObject, public cpu::Thread {
   void DeliverAPCs();
   void RundownAPCs();
   cpu::ppc::PPCContext* ApcQueueContext();
+  void ExecuteRestored();
+  void ExecuteCheckpointYieldResume();
+  void ExecuteCheckpointResumeImpl();
 
   // Publishes a new effective priority to the guest KTHREAD field, the host
   // thread and the scheduler's ready queue. Every change goes through here.
@@ -765,6 +950,8 @@ class XThread : public XObject, public cpu::Thread {
   bool guest_thread_ = false;
   bool main_thread_ = false;  // Entry-point thread
   bool running_ = false;
+  // Nested, as a routine can itself wait alertably.
+  uint32_t user_apc_depth_ = 0;
 
   int32_t priority_ = 0;       // current effective priority (may be decayed)
   int32_t base_priority_ = 0;  // priority floor — decay never goes below this
@@ -786,8 +973,13 @@ class XThread : public XObject, public cpu::Thread {
   // hold object_refs); excluded cases fall back to the exception throw.
   bool reentry_armed_ = false;
   uint32_t reentry_nested_guest_depth_ = 0;
+  // Base host stack pointer recorded in Execute()/ExecuteRestored() on the
+  // active fiber/thread stack so KeSetCurrentStackPointers only triggers
+  // Reenter() once consumed host stack depth reaches 64 KB.
+  uintptr_t reentry_host_stack_top_ = 0;
 
  public:
+  uintptr_t reentry_host_stack_top() const { return reentry_host_stack_top_; }
   void EnterNestedGuestCall() { ++reentry_nested_guest_depth_; }
   void LeaveNestedGuestCall() {
     if (reentry_nested_guest_depth_) {
@@ -796,36 +988,56 @@ class XThread : public XObject, public cpu::Thread {
   }
 
  private:
+  friend class XHostThread;
 
   // When the cooperative scheduler is active, the guest thread runs on this
   // fiber instead of its own host thread (cpu::Thread::thread_).
   std::unique_ptr<xe::threading::Fiber> fiber_;
   xe::threading::Fiber* active_fiber_ = nullptr;
   std::unique_ptr<UserMode> user_mode_;
+  std::vector<ExceptionDispatch> exception_dispatches_;
   SchedulerLinks scheduler_links_;
   // Set by the first ReclaimExited so both terminal paths reclaim once.
   std::atomic<bool> self_reference_dropped_{false};
+  std::atomic<uint32_t> posted_io_{0};
   // Owned by XObject::Enter/LeaveCooperativeWait.
   std::atomic<XObject*> cooperative_wait_object_{nullptr};
   // Signaled when a fiber-backed thread exits, so waits on the thread object
   // resolve (the host thread handle that normally serves this role is absent).
   std::unique_ptr<xe::threading::Event> fiber_exit_event_;
+  Delay0BackoffState delay0_backoff_;
+  CheckpointYieldDescriptor checkpoint_yield_;
+  std::atomic<uint32_t> uncheckpointable_depth_{0};
+  std::vector<uint8_t> restored_jit_stack_;
+  std::vector<uint8_t> restored_jit_reloc_blob_;
+  uint32_t restored_g2h_kind_ = 0;
+  uint64_t restored_old_h2g_sp_ = 0;
+  bool last_save_jit_stack_relocatable_ = true;
 
   std::mutex thread_lock_;
 };
 
 class XHostThread : public XThread {
  public:
+  // |on_fiber| runs |host_fn| on a scheduler fiber instead, for a routine that
+  // only blocks in guest waits.
   XHostThread(KernelState* kernel_state, uint32_t stack_size,
               uint32_t creation_flags, std::function<int()> host_fn,
-              uint32_t guest_process = 0);
+              uint32_t guest_process = 0, bool on_fiber = false);
 
-  bool is_host_thread() const override { return true; }
+  bool is_host_thread() const override { return !on_fiber_; }
 
   void Execute() override;
 
+  bool SaveFiberHostThread(ByteStream* stream);
+  static object_ref<XHostThread> RestoreFiberHostThread(
+      KernelState* kernel_state, ByteStream* stream,
+      std::function<int()> host_fn);
+
  private:
+  XHostThread() : XThread(nullptr), on_fiber_(true) {}
   std::function<int()> host_fn_;
+  bool on_fiber_;
 };
 
 }  // namespace kernel

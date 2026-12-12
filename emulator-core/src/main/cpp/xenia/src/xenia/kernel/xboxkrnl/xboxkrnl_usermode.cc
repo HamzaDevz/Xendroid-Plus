@@ -22,6 +22,7 @@
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/util/shim_utils.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_private.h"
+#include "xenia/kernel/xboxkrnl/xboxkrnl_rtl.h"
 #include "xenia/kernel/xthread.h"
 #include "xenia/xbox.h"
 
@@ -36,20 +37,6 @@ using namespace xe::literals;
 using cpu::ppc::PPCContext;
 
 namespace {
-
-// CONTEXT fields.
-constexpr uint32_t kContextFlags = 0x0;
-constexpr uint32_t kContextMsr = 0x4;
-constexpr uint32_t kContextIar = 0x8;
-constexpr uint32_t kContextLr = 0xC;
-constexpr uint32_t kContextCtr = 0x10;
-constexpr uint32_t kContextGpr = 0x18;
-constexpr uint32_t kContextCr = 0x118;
-constexpr uint32_t kContextXer = 0x11C;
-// After the FPSCR and the 32 FPRs: whether the context is user mode's.
-constexpr uint32_t kContextUserModeControl = 0x228;
-constexpr uint32_t kContextControl = 0x1;
-constexpr uint32_t kContextInteger = 0x4;
 
 // Trap frame layout. RuntimeHost uses the GPRs, lr and iar. XeFu also uses
 // ctr, cr and xer and sets ctr before resuming. Where msr goes is unknown.
@@ -298,7 +285,8 @@ uint32_t UserModeCodeFault(PPCContext* context, uint32_t address) {
   if (!user_mode || !user_mode->in_user_code || !user_mode->running ||
       xe::threading::Fiber::GetCurrentFiber() !=
           user_mode->running->fiber.get()) {
-    return 0;
+    // Outside user code the fault is the kernel's to dispatch.
+    return DispatchCodeFetchFault(context, address);
   }
   FillAccessViolationRecord(user_mode, address, false, address);
   uint32_t resume_address;
@@ -638,12 +626,16 @@ void KeContextToKframes_entry(lpvoid_t kframes, lpvoid_t context,
 DECLARE_XBOXKRNL_EXPORT1(KeContextToKframes, kThreading, kImplemented);
 
 // Dropping more than was asked for only costs a fault, so none reads its args.
-void KeFlushUserModeCurrentTb_entry() { kernel_memory()->FlushUserPageTable(); }
+void KeFlushUserModeCurrentTb_entry() {
+  kernel_memory()->FlushChangedUserPages();
+}
 DECLARE_XBOXKRNL_EXPORT1(KeFlushUserModeCurrentTb, kMemory, kImplemented);
 
-void KeFlushUserModeTb_entry() { kernel_memory()->FlushUserPageTable(); }
+void KeFlushUserModeTb_entry() { kernel_memory()->FlushChangedUserPages(); }
 DECLARE_XBOXKRNL_EXPORT1(KeFlushUserModeTb, kMemory, kImplemented);
 
+// TODO(has207): keeping unchanged pages here, as the user mode flushes do,
+// bugchecks Crimson Skies under XeFu for an unknown reason.
 void KeFlushCurrentEntireTb_entry() { kernel_memory()->FlushUserPageTable(); }
 DECLARE_XBOXKRNL_EXPORT1(KeFlushCurrentEntireTb, kMemory, kImplemented);
 

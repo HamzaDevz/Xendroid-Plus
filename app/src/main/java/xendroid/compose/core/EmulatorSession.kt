@@ -25,6 +25,11 @@ class EmulatorSession {
     // quit could let a restore race the guest's final storage writes.
     @Volatile private var contentLease: xendroid.compose.archive.ContentLease? = null
 
+    /** The active storage lease acquired by [prepareStorage], for pre-boot setup that mutates content. */
+    internal val activeContentLease: xendroid.compose.archive.ContentLease?
+        get() = contentLease
+
+    @Volatile
     var booted: Boolean = false
         private set
 
@@ -122,13 +127,18 @@ class EmulatorSession {
         runCatching { EmulatorRuntime.emulator?.flush_gpu_caches() }
     }
 
-    /** Single input sink for ALL controls. value = KEY_VALUE_UNUSED (-1) for digital, or a
-     *  signed short magnitude for thumbsticks. Dropped until boot() has run: native key_event
+    /** Single input sink for ALL controls. value = KEY_VALUE_UNUSED (-1) for digital, the 0-255
+     *  travel of an analog trigger (LT, RT), or a signed short magnitude for thumbsticks.
+     *  Dropped until boot() has run: native key_event
      *  unconditionally derefs g_windowed_app_ref, null until the detached boot thread sets it
      *  (a controller press during the boot splash would crash). */
     fun keyEvent(keyCode: Int, pressed: Boolean, value: Int) {
         if (!booted) return
-        if (keyCode in p1Held.indices) p1Held[keyCode] = pressed
+        // #97: an analog trigger counts as held past XInput's threshold, as the core's
+        // keystrokes take it, not from its first 2 % (gyro aim while LT is held).
+        if (keyCode in p1Held.indices) p1Held[keyCode] =
+            if ((keyCode == xendroid.compose.gamepad.AnalogTriggers.KC_TRIGGER_L ||
+                    keyCode == xendroid.compose.gamepad.AnalogTriggers.KC_TRIGGER_R) && value >= 0) value > 0x1F else pressed
         core.key_event(keyCode, pressed, value)
     }
 
@@ -191,12 +201,29 @@ class EmulatorSession {
     fun frameGenerationGpuHistogram(): LongArray? = if (booted) core.frame_generation_gpu_histogram() else null
     /** {pipeline creations, ns spent in them, in flight} since the process started; null before boot. */
     fun shaderCompileStats(): LongArray? = if (booted) core.shader_compile_stats() else null
+    /** Why the core gave up before the game ran ("graphics": Vulkan didn't start), or null while
+     *  it hasn't; null before boot. */
+    fun bootFailure(): String? = if (booted) core.boot_failure() else null
     /** {backend, blocks played, blocks concealed, device xruns} since the process started; null before boot. */
     fun audioRunStats(): LongArray? = if (booted) core.audio_run_stats() else null
+    /** The diagnostic build's "Capture frame": whether the core has the GPU trace writer. */
+    fun frameTraceAvailable(): Boolean = booted && core.frame_trace_available()
+    /** The next whole frame the GPU runs, to <storage root>/traces; false when it can't. */
+    fun requestFrameTrace(): Boolean = booted && core.request_frame_trace()
     /** PRE-boot: where the core leaves a fatal error's message before aborting. */
     fun setFatalReportPath(path: String?) = core.set_fatal_report_path(path)
-    fun presenterWork(): LongArray = if (booted) core.presenter_work() else longArrayOf(0, 0, 0)
+    fun presenterWork(): LongArray = if (booted) core.presenter_work() else longArrayOf(0, 0, 0, 0)
+    fun setPresenterAdpfTarget(targetNs: Long) { if (booted) core.set_presenter_adpf_target(targetNs) }
     fun setFrameGeneration(enabled: Boolean, preset: Int, hz: Float) { if (booted) core.set_frame_generation(enabled, preset, hz) }
+    /** Requested mode; the native presenter drains and switches on its own thread. */
+    fun zeroFgMode(): ZeroFgMode = if (booted) ZeroFgMode.fromValue(core.zerofg_mode()) else ZeroFgMode.OFF
+    fun setZeroFgMode(mode: ZeroFgMode) { if (booted) core.set_zerofg_mode(mode.value) }
+    /** MFG: the multiplier ceiling (2 to 4); the presenter takes it at its next reanchor. */
+    fun zeroFgMultiplier(): Int = if (booted) core.zerofg_multiplier() else 2
+    fun setZeroFgMultiplier(n: Int) { if (booted) core.set_zerofg_multiplier(n.coerceIn(2, 4)) }
+    fun zeroFgMainSurfaceActive(): Boolean = booted && core.zerofg_main_surface_active()
+    /** Rate of outputs delivered by the native presenter, not inferred from a multiplier. */
+    fun outputFps(): Double = if (booted) core.output_fps() else 0.0
     fun setLsfg(enabled: Boolean, cache: String, hz: Float, multiplier: Int = 2) {
         if (booted) core.set_lsfg(enabled, cache, hz, multiplier.coerceIn(2, 4))
     }
@@ -264,5 +291,68 @@ fun fpsLimit(): Int {
     /** Before boot: the guest can ask at any point after. */
     fun discSetKnown(labels: List<String>, paths: List<String>) {
         core.disc_set_known(labels.toTypedArray(), paths.toTypedArray())
+    }
+
+    // ---- XSAV v3 save states (blocking I/O & checkpoint pause/restore: MUST run off the main thread, e.g. Dispatchers.IO) ----
+
+    /** Queries whether the active guest session can save or restore a save state (e.g. 1x scale guard). */
+    fun canSaveState(): XsavStatus =
+        if (!booted) XsavStatus.NOT_READY else XsavStatus.fromCode(core.xsav_can_save_state())
+
+    /** Atomically saves the active guest state to [path]. Call off the main thread (Dispatchers.IO). */
+    fun saveState(path: String): XsavStatus {
+        if (!booted) return XsavStatus.NOT_READY
+        if (path.isBlank()) return XsavStatus.INVALID_PATH
+        return XsavStatus.fromCode(core.xsav_save_file(path))
+    }
+
+    /** Restores guest state from [path], capturing an in-memory undo snapshot first. Call off the main thread (Dispatchers.IO). */
+    fun restoreState(path: String): XsavStatus {
+        if (!booted) return XsavStatus.NOT_READY
+        if (path.isBlank()) return XsavStatus.INVALID_PATH
+        return XsavStatus.fromCode(core.xsav_restore_file(path))
+    }
+
+    /** Reverts the last save-state restore if an undo snapshot is available. Call off the main thread (Dispatchers.IO). */
+    fun undoRestore(): XsavStatus =
+        if (!booted) XsavStatus.NOT_READY else XsavStatus.fromCode(core.xsav_undo_restore())
+
+    /** True when an in-memory undo snapshot is available for [undoRestore]. */
+    fun hasUndoState(): Boolean =
+        booted && core.xsav_has_undo()
+
+    /**
+     * Header-only 128-byte XSAV v3 metadata probe; works before [bootOnce] (requires only
+     * `EmulatorRuntime.ensureLoaded()`). Call off the main thread (Dispatchers.IO).
+     */
+    fun readSaveMetadata(path: String): Emulator.XsavInfo? {
+        if (path.isBlank()) return null
+        return EmulatorRuntime.emulator?.xsav_read_metadata(path)
+    }
+
+    /** Convenience boolean aliases preserved for callers that only check success/failure. */
+    fun saveStateToFile(path: String): Boolean = saveState(path).isOk
+    fun restoreStateFromFile(path: String): Boolean = restoreState(path).isOk
+    fun undoLastStateRestore(): Boolean = undoRestore().isOk
+    fun readSaveStateMetadata(path: String): Emulator.XsavInfo? = readSaveMetadata(path)
+}
+
+/** Structured XSAV v3 operation result mirroring native `xe::Emulator::XsavOpStatus` (`0..8`). */
+enum class XsavStatus(val code: Int) {
+    OK(Emulator.XSAV_OK),
+    NOT_READY(Emulator.XSAV_NOT_READY),
+    INVALID_PATH(Emulator.XSAV_INVALID_PATH),
+    UNSUPPORTED_RESOLUTION_SCALE(Emulator.XSAV_UNSUPPORTED_RESOLUTION_SCALE),
+    TITLE_MISMATCH(Emulator.XSAV_TITLE_MISMATCH),
+    CORRUPT_OR_TRUNCATED(Emulator.XSAV_CORRUPT_OR_TRUNCATED),
+    UNRELOCATABLE_COLD_START(Emulator.XSAV_UNRELOCATABLE_COLD_START),
+    AUDIO_PAUSE_TIMEOUT(Emulator.XSAV_AUDIO_PAUSE_TIMEOUT),
+    IO_OR_INTERNAL_ERROR(Emulator.XSAV_IO_OR_INTERNAL_ERROR);
+
+    val isOk: Boolean get() = this == OK
+
+    companion object {
+        fun fromCode(code: Int): XsavStatus =
+            entries.firstOrNull { it.code == code } ?: IO_OR_INTERNAL_ERROR
     }
 }

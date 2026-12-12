@@ -1,6 +1,8 @@
 package xendroid.compose.ui.keymap
 
 import android.view.InputDevice
+import android.view.MotionEvent
+import android.view.Window
 import android.view.KeyEvent as AndroidKeyEvent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -25,6 +27,8 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -40,15 +44,18 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.DialogWindowProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import xendroid.compose.R
 import xendroid.compose.data.GameButton
 import xendroid.compose.data.GameButtons
+import xendroid.compose.gamepad.AnalogTriggers
 import xendroid.compose.ui.design.Gamepads
 import xendroid.compose.ui.design.LocalSwapConfirm
 import xendroid.compose.ui.design.LocalXdToast
@@ -77,7 +84,7 @@ private val Warn = Color(0xFFE9A23B)
  * places (and says so). A controller works it too: A picks the key, Y clears, X swaps A/B and X/Y.
  */
 @Composable
-fun KeymapScreen(vm: KeymapViewModel, onBack: () -> Unit) {
+fun KeymapScreen(vm: KeymapViewModel, onBack: () -> Unit, inGame: Boolean = false) {
     val state by vm.state.collectAsStateWithLifecycle()
     val swap by vm.swap.collectAsStateWithLifecycle()
     val toast = LocalXdToast.current
@@ -133,6 +140,7 @@ fun KeymapScreen(vm: KeymapViewModel, onBack: () -> Unit) {
                 else -> false
             }
         },
+        showNav = !inGame,
     ) {
         BoxWithConstraints(Modifier.fillMaxWidth()) {
             val wide = maxWidth >= 720.dp
@@ -262,10 +270,36 @@ private fun KeyCaptureSheet(label: String, current: String, onKey: (Int) -> Unit
     val c = Xd.colors
     val focus = remember { FocusRequester() }
     LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
+    // One capture per sheet: a pad may send a trigger both as its L2/R2 key and as an axis.
+    val taken = remember { booleanArrayOf(false) }
+    val currentOnKey by rememberUpdatedState(onKey)
+    fun take(key: Int) {
+        if (taken[0]) return
+        taken[0] = true
+        currentOnKey(key)
+    }
     XdSheet(onDismiss = onDismiss, title = stringResource(R.string.km_press, label), actions = {
         XdButton(stringResource(R.string.xd_km_leave_unbound), { onKey(0) }, kind = XdButtonKind.GHOST)
         XdButton(stringResource(R.string.common_cancel), onDismiss)
-    }) {
+    }, swapConfirmInput = false) {
+        // #97: a pad in analog mode sends its triggers only as axes. Past half way they stand
+        // for its L2 and R2 keys, whose mapping the game's trigger axes follow. The sheet is a
+        // dialog: the controller's motion goes to its own window, not to the activity's.
+        val view = LocalView.current
+        DisposableEffect(view) {
+            val window = (view.parent as? DialogWindowProvider)?.window
+            val original = window?.callback
+            if (window != null && original != null) {
+                window.callback = object : Window.Callback by original {
+                    override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
+                        val key = triggerKeyOf(event) ?: return original.dispatchGenericMotionEvent(event)
+                        take(key)
+                        return true
+                    }
+                }
+            }
+            onDispose { if (window != null && original != null) window.callback = original }
+        }
         Column(
             Modifier.fillMaxWidth().focusRequester(focus).focusable()
                 .onKeyEvent { ev ->
@@ -274,7 +308,7 @@ private fun KeyCaptureSheet(label: String, current: String, onKey: (Int) -> Unit
                     // Back from the phone itself (not a controller's Select) leaves without binding.
                     if (native.keyCode == AndroidKeyEvent.KEYCODE_BACK && !Gamepads.isController(InputDevice.getDevice(native.deviceId))) {
                         onDismiss()
-                    } else if (native.repeatCount == 0) onKey(native.keyCode)
+                    } else if (native.repeatCount == 0) take(native.keyCode)
                     true
                 }
                 .padding(vertical = 10.dp),
@@ -287,6 +321,18 @@ private fun KeyCaptureSheet(label: String, current: String, onKey: (Int) -> Unit
             Text(stringResource(R.string.km_waiting), style = XdText.label, color = c.fg)
             Text(stringResource(R.string.km_now, current), style = XdText.small, color = c.fg3)
         }
+    }
+}
+
+/** L2 or R2 for a trigger axis pushed past half way, as the game's triggers read them (#97). */
+private fun triggerKeyOf(event: MotionEvent): Int? {
+    if (event.source and InputDevice.SOURCE_JOYSTICK != InputDevice.SOURCE_JOYSTICK) return null
+    val half = AnalogTriggers.BUTTON_THRESHOLD
+    val axes = AnalogTriggers.readPadAxes(event)
+    return when {
+        axes.lt > half -> AndroidKeyEvent.KEYCODE_BUTTON_L2
+        axes.rt > half -> AndroidKeyEvent.KEYCODE_BUTTON_R2
+        else -> null
     }
 }
 

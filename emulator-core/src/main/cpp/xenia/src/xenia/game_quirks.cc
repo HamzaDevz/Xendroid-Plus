@@ -2,14 +2,88 @@
 #include "xenia/game_quirks.h"
 
 #include <array>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
 #include <string>
+#include <unordered_set>
 #include <variant>
 
 #include "xenia/base/cvar.h"
 #include "xenia/base/logging.h"
+#include "xenia/base/platform.h"
+
+#if XE_PLATFORM_xendroid || XE_PLATFORM_ANDROID
+#include <unistd.h>
+DECLARE_string(vulkan_lib_path);
+#endif
 
 namespace xe {
 namespace game_quirks {
+
+namespace {
+
+bool IsTurnipAdreno750OrNewer() {
+#if XE_PLATFORM_xendroid || XE_PLATFORM_ANDROID
+  const RecordedVulkanDriverKind kind = GetRecordedVulkanDriverKind();
+  if (kind != RecordedVulkanDriverKind::kUnknown &&
+      kind != RecordedVulkanDriverKind::kMesaTurnip) {
+    return false;
+  }
+  if (kind == RecordedVulkanDriverKind::kUnknown &&
+      (cvars::vulkan_lib_path.empty() || access("/dev/kgsl-3d0", F_OK) != 0)) {
+    return false;
+  }
+  const char* source = "none";
+  const int model = DetectAndroidAdrenoModel(&source);
+  const bool result = IsAdreno750OrNewerModel(model);
+  XELOGI("game_quirks: Adreno model={} (source={}) -> adreno750_or_newer={}",
+         model, source, result);
+  return result;
+#else
+  return false;
+#endif
+}
+
+// Guard D9: clean Vulkan driver classification via
+// VkPhysicalDeviceDriverProperties::driverID (never probing device nodes so
+// Mesa PanVK never triggers proprietary Mali quirks).
+bool IsArmMaliProprietaryDriver() {
+  return GetRecordedVulkanDriverKind() ==
+         RecordedVulkanDriverKind::kArmProprietary;
+}
+
+// Guard D9: Qualcomm proprietary driver only (zero impact on Mesa Turnip).
+bool IsQualcommProprietaryDriver() {
+  return GetRecordedVulkanDriverKind() ==
+         RecordedVulkanDriverKind::kQualcommProprietary;
+}
+
+// Adreno 6xx and older (Snapdragon 865 and below): prefers Vulkan device
+// properties recorded at VulkanDevice init (Android 15/16 SELinux-safe) with
+// fallback to DetectAndroidAdrenoModel().
+bool IsAdrenoBelow700() {
+  int model = GetRecordedVulkanAdrenoModel();
+#if XE_PLATFORM_xendroid || XE_PLATFORM_ANDROID
+  if (model == 0) {
+    model = DetectAndroidAdrenoModel();
+  }
+#endif
+  return IsAdrenoBelow700Model(model);
+}
+
+std::mutex& QuirkStateMutex() {
+  static std::mutex mutex;
+  return mutex;
+}
+uint32_t g_active_quirk_title_id = 0;
+std::unordered_set<std::string>& UserGameConfigKeys() {
+  static std::unordered_set<std::string> keys;
+  return keys;
+}
+
+}  // namespace
 
 using QuirkValue = std::variant<bool, int64_t, double, const char*>;
 
@@ -18,6 +92,8 @@ struct Quirk {
   const char* cvar;
   QuirkValue value;
   const char* note;
+  // Only on hosts where this returns true; every host when null.
+  bool (*host_condition)() = nullptr;
 };
 
 // Entries apply at per-game-config priority, so a user's own per-game config
@@ -34,6 +110,11 @@ static const Quirk kQuirks[] = {
      "ir3 cannot compile fmadz"},
     {0x494707D4, "vulkan_in_pass_resolve", true, "in-pass resolves tuned here"},
     {0x49470804, "vulkan_in_pass_resolve", true, "in-pass resolves tuned here"},
+    // Red Dead Redemption: in-pass color resolves eliminate blocking stalls
+    // (0.5 -> 0.0) and reduce GPU frame time (28.5-29.7 -> 26.5 ms) with clean
+    // rendering on Adreno 825 / Turnip (Wave 5 factorial A/B, 2026-11-25).
+    {0x5454082B, "vulkan_in_pass_resolve", true,
+     "in-pass resolves reduce GPU time and blocking stalls"},
     {0x494707D4, "network_enabled", false, "hangs on a blocking recvfrom"},
     {0x49470804, "network_enabled", false, "hangs on a blocking recvfrom"},
     {0x4E4D083A, "spirv_multiply_zero_test_on_bits", true,
@@ -72,12 +153,11 @@ static const Quirk kQuirks[] = {
      "unmet memory waits re-checked early"},
     {0x45410961, "wait_reg_mem_backoff_max_us", int64_t(200),
      "unmet memory waits re-checked within 200 us"},
-    // Forza Horizon: both exact (the same image for every input); on the POCO
-    // F7 (Adreno 825) together +3.0% fps, -3.7% GPU time (AB5, 2026-09-29).
+    // Forza Horizon: exact (the same image for every input); on the POCO F7
+    // (Adreno 825), with the cheaper 21-bit rounding that went with the Xenos
+    // scalar ops, +3.0% fps, -3.7% GPU time (AB5, 2026-09-29).
     {0x4D5309C9, "spirv_texture_sign_branch", true,
      "exact texture sign decode in a uniform branch"},
-    {0x4D5309C9, "spirv_fast_precision_rounding", true,
-     "exact cheaper 21-bit rounding"},
     // Exact too: ~10 full-screen textures reloaded per frame skip the copy from
     // a buffer; +4.5% fps, -5.4% GPU time on the POCO F7 (2026-09-29).
     {0x4D5309C9, "vulkan_texture_load_to_image", true,
@@ -87,14 +167,9 @@ static const Quirk kQuirks[] = {
     // fps with the POCO F7 cool; 2026-09-30).
     {0x4D5309C9, "vulkan_direct_host_resolve_to_texture", true,
      "resolves store straight into their textures"},
-    // Main pass -7% (AB5). No visible difference parked, over a 45 s drive
-    // and in the pause menu (2026-09-30); night, rain and tunnels unchecked.
-    {0x4D5309C9, "spirv_ps_relaxed_math", int64_t(3),
-     "no SM3 zero-multiply or 21-bit rounding emulation in pixel shaders"},
-    // 55% of the main pass draws use alpha to coverage: main pass -7.5%, the
-    // same foliage parked and driving (only the dither pattern differs).
-    {0x4D5309C9, "host_alpha_to_coverage", true,
-     "alpha to coverage by the host's fixed function"},
+    // #65: spirv_ps_relaxed_math and host_alpha_to_coverage removed for Forza
+    // Horizon (0x4D5309C9) because they caused ground/under-car flicker on
+    // Adreno 740/750.
     // The shadow atlas is cleared by 4x depth-only quads read back as 1x: no
     // more 1x <-> 4x transfers of it, GPU time -1.1 ms (-3.4%), the same
     // shadows (depth at the double-resolution pixel centers instead of the 4x
@@ -164,13 +239,12 @@ static const Quirk kQuirks[] = {
     // road markings over a drive (S45, 2026-10-01).
     {0x4D5309C9, "spirv_vs_relaxed_math", int64_t(1),
      "no SM3 zero-multiply emulation in vertex shaders"},
-    // The scene is drawn in 3 bands of predicated tiling replaying the same
-    // command buffers: every draw executed only in the first band it's
-    // predicated into, into render targets as tall as the screen, each band
-    // resolved from its rows - 2916 -> ~1980 draws per frame, GPU time -1.0 to
-    // -1.1 ms at the 30 fps cap (S49, S51), the same image parked and over
-    // drives (2026-10-02). Unchecked: shaders using the pixel position in the
-    // ~300 draws only the lower bands have.
+    // Re-enabled after e2e69a3c4 fixed later-band intra-band replays
+    // (TilingBandDrawSet::first_band) and 64-bit SET_BIN_SELECT notification
+    // (#65): POCO F7 hardware Gate V4 ABBA measured draws -34.3%,
+    // GPU -2.70 ms / -13.4%, FPS +7.2%, entry_ssim=1.00000, with boot-time
+    // merge_tiling_bands=true keeping the barn and autumn trees 100% intact at
+    // 2.6 MI / 119 mph.
     {0x4D5309C9, "merge_tiling_bands", true,
      "the bands of predicated tiling drawn as one"},
     // The JIT with the host's NaN rules for scalar FPU and VMX arithmetic
@@ -186,6 +260,16 @@ static const Quirk kQuirks[] = {
     {0x4D5309C9, "a64_vmx_nan_fixup", false, "VMX NaNs by the host's rules"},
     {0x4D5309C9, "inline_leaf_max_instructions", int64_t(32),
      "leaves up to 32 instructions inlined"},
+    // Adreno 6xx and older (dfdx047/Xenolith 116c6a1e4): 4x render targets
+    // stored with 2 samples (+26% FPS on Adreno 650).
+    {0x4D5309C9, "msaa_4x_as_2x", true,
+     "4x MSAA stored as 2x on Adreno 6xx and older", IsAdrenoBelow700},
+    // Arm Mali proprietary driver only (dfdx047/Xenolith 3a872c930, Guard D9:
+    // VK_DRIVER_ID_ARM_PROPRIETARY, never PanVK): native HW 4x MSAA avoids
+    // 2560x1024 4x fragment cost (+23.8% FPS on Mali-G615).
+    {0x4D5309C9, "vulkan_msaa_4x_as_2x2", false,
+     "native hardware 4x MSAA avoids 2560x1024 4x fragment cost on Mali",
+     IsArmMaliProprietaryDriver},
     // Forza Horizon 2 (the same engine family) takes Forza Horizon's GPU
     // quirks: racing in its first race at full throttle, GPU time 41.1 / 36.4
     // -> 20.2 / 20.2 ms per frame, 24-27 -> 29.95 fps, frames over 37 ms
@@ -202,8 +286,6 @@ static const Quirk kQuirks[] = {
      "texture signs known to the host compiler per pipeline"},
     {0x4D530AA4, "spirv_texture_sign_branch", true,
      "exact texture sign decode in a uniform branch"},
-    {0x4D530AA4, "spirv_fast_precision_rounding", true,
-     "exact cheaper 21-bit rounding"},
     {0x4D530AA4, "skip_overwritten_transfers", true,
      "no transfers into what the draw overwrites"},
     {0x4D530AA4, "skip_overwritten_transfers_cutout", true,
@@ -216,8 +298,8 @@ static const Quirk kQuirks[] = {
      "resolve clears inside the game's render pass"},
     {0x4D530AA4, "spirv_texture_implicit_lod", true,
      "2D texture fetches with the host's LOD"},
-    {0x4D530AA4, "spirv_ps_relaxed_math", int64_t(3),
-     "no SM3 zero-multiply or 21-bit rounding emulation in pixel shaders"},
+    {0x4D530AA4, "spirv_ps_relaxed_math", int64_t(1),
+     "no SM3 zero-multiply emulation in pixel shaders"},
     {0x4D530AA4, "spirv_vs_relaxed_math", int64_t(1),
      "no SM3 zero-multiply emulation in vertex shaders"},
     {0x4D530AA4, "host_alpha_to_coverage", true,
@@ -236,6 +318,10 @@ static const Quirk kQuirks[] = {
      "scalar FPU NaNs by the host's rules"},
     {0x4D530AA4, "a64_vmx_nan_fixup", false,
      "VMX NaNs by the host's rules"},
+    // Arm Mali proprietary driver only (dfdx047/Xenolith 3a872c930, Guard D9).
+    {0x4D530AA4, "vulkan_msaa_4x_as_2x2", false,
+     "native hardware 4x MSAA avoids 2x2 fragment cost on Mali",
+     IsArmMaliProprietaryDriver},
     // Gears of War 3 (Unreal Engine 3) draws the depth of each projected
     // shadow at 4x MSAA into EDRAM it then reads as 1x - 20 shadows a frame in
     // its first checkpoint, each a 4x -> 1x and a 1x -> 4x transfer: 96
@@ -248,6 +334,32 @@ static const Quirk kQuirks[] = {
      "4x depth-only shadow draws into the 1x surface of their samples"},
     {0x4D5308AB, "vulkan_samples_as_pixels_simple_ps", true,
      "4x draws with simple pixel shaders into the 1x surface"},
+    // Software round-toward-zero in vertex shaders (after 2026-10-05) pushed
+    // that same fountain checkpoint (~2520 draws, 65 passes, 6298 tiles a
+    // frame) back to 21.3-21.6 fps, 44.6-45.2 ms of GPU a frame with pass
+    // timestamps (1280x2048 scene pass 29.2-29.9 ms, 1120x2352 shadow pass
+    // 3.3-3.4 ms). Measured on the POCO F7 (Adreno 825, Turnip V38,
+    // 2026-11-18):
+    // - Without software RTZ: 31.3 ms (1280x2048 18.8 ms, 1120x2352 1.33 ms),
+    //   no exploding or z-fighting geometry in the scene.
+    // - Without SM3 zero-multiply emulation in vertex shaders (exact for finite
+    //   operands, so positions still match across passes): 40.8 ms (1280x2048
+    //   25.5 ms).
+    // - 2D fetches with the host's implicit LOD: 43.5 ms.
+    // - Texture loads straight into the image (exact, interleaved A/B):
+    //   45.2 -> 44.5 ms (misc 5.58 -> 4.65 ms).
+    // Together: 28.2 ms of GPU a frame (-37%, 1280x2048 15.3 ms, 1120x2352
+    // 1.01 ms), 29.3-30 fps even with pass timestamps on, the same sky,
+    // horizon, cobblestone ground and fountain. Memexport barriers by range,
+    // structured forward jumps and coarse 4x-as-1x were neutral here.
+    {0x4D5308AB, "alu_round_toward_zero", false,
+     "vertex math with the host's rounding"},
+    {0x4D5308AB, "spirv_vs_relaxed_math", int64_t(1),
+     "no SM3 zero-multiply emulation in vertex shaders"},
+    {0x4D5308AB, "spirv_texture_implicit_lod", true,
+     "2D texture fetches with the host's LOD"},
+    {0x4D5308AB, "vulkan_texture_load_to_image", true,
+     "texture loads straight into the image"},
     // Its render thread waits for ring buffer space (the read pointer at
     // +0x2B10, the title's 5000 ms hang timeout) about 10 ms a frame at 60
     // fps with the Unlock FPS patch. Parked instead of spinning: Guest CPU 3
@@ -334,14 +446,15 @@ static const Quirk kQuirks[] = {
     {0x4541098E, "spirv_texture_implicit_lod", true,
      "2D texture fetches with the host's LOD"},
     // Without the Shader Model 3 "0 * x = 0" emulation and the 21-bit
-    // rounding in pixel shaders, and the former in vertex shaders, as for
-    // Forza Horizon: main pass 11.4 -> 9.9 ms, the 640x4096 passes 1.57 ->
+    // rounding (gone for every title since 2026-10-30) in pixel shaders, and
+    // the former in vertex shaders, as for Forza Horizon (measured with 3):
+    // main pass 11.4 -> 9.9 ms, the 640x4096 passes 1.57 ->
     // 1.32 ms, GPU time 24.8 -> 23.5 ms a frame with the phone hotter. The
     // same image standing on the deck at night in the rain with the lighting
     // right - no black or white pixels; the colored specks flickering on the
     // pistol's emblem are there with either (restart A/B pair, 2026-10-07).
-    {0x4541098E, "spirv_ps_relaxed_math", int64_t(3),
-     "no SM3 zero-multiply or 21-bit rounding emulation in pixel shaders"},
+    {0x4541098E, "spirv_ps_relaxed_math", int64_t(1),
+     "no SM3 zero-multiply emulation in pixel shaders"},
     {0x4541098E, "spirv_vs_relaxed_math", int64_t(1),
      "no SM3 zero-multiply emulation in vertex shaders"},
     // It copies memory with the GPU while loading - one vertex shader
@@ -400,11 +513,185 @@ static const Quirk kQuirks[] = {
      "its CPU reads what the GPU writes with memory export"},
     {0x53510823, "memexport_await_fences", true,
      "the output is in guest memory when the GPU signals"},
+    // Forza Motorsport 4 resolves its car shadow's 16-bit fixed depth moments
+    // as signed integers with an exponent bias of +10 and samples them as
+    // integers times 2^-15 (num_format integer, exponent adjust -15). Packed
+    // as unsigned fractions they saturated, and sampled normalized they came
+    // out 2^15 times too small: everything under the car was in shadow, a
+    // black square. With both, a race start shows the car's own shadow and no
+    // square; with the integer fetch switched off at run time the square is
+    // back (runtime A/B, POCO F7, 2026-10-30, without the accurate resolve
+    // options).
+    {0x4D530910, "resolve_fixed16_bias_copies_integers", true,
+     "the car shadow's depth moments resolve as integers"},
+    {0x4D530910, "texture_integer_num_format", true,
+     "the car shadow samples its depth moments as integers"},
+    // Halo: Reach, standing in the first mission: 17 fps with none of these, its
+    // limit of 30 fps with them, the sky, the fog and the distant valley matching
+    // (2026-11-04). The steps below are measured with the GPU's timestamps, which
+    // cost a little: 64.4 ms a frame to start with, 35.9 ms with all of them.
+    // Its particles are updated in place by a vertex shader (838B50F94967ACAD)
+    // with memory export, 115 draws of 16 particles each, the others also
+    // exporting or waiting for that:
+    // - Each exporting draw got a barrier, whatever the next draw touched, ending
+    //   the render pass and invalidating the GPU's caches: 53.0 ms, 103 render
+    //   passes instead of 227, by range.
+    // - Each jump of that shader went through a loop and a switch over all its
+    //   labels, up to 43 jumps in 14 iterations: 50.5 ms as if and else.
+    // - Everything that reaches a memory export, there most of it, was rounded
+    //   toward zero in software, which the host can't do in hardware (39184
+    //   instructions, 8.6 ms for those draws, down to 4.9 ms). No exploding or
+    //   z-fighting geometry on foot in the first mission without it: 43.1 ms.
+    // Its half-resolution soft particles (11 draws) kept its depth moving between
+    // 1x and 4x, 24000 tiles a frame, down to 13000 with them in the 1x surface,
+    // shaded once per 2x2 pixels (2.9 ms). The rest are the exact or tested options
+    // of the other titles. NOT spirv_ps_relaxed_math: it darkens the sky and
+    // brightens the valley.
+    {0x4D53085B, "vulkan_memexport_barriers_by_range", true,
+     "barriers only between exports and draws that touch them"},
+    {0x4D53085B, "spirv_structured_forward_jumps", true,
+     "shader jumps as if and else"},
+    {0x4D53085B, "alu_round_toward_zero", false,
+     "vertex math with the host's rounding"},
+    {0x4D53085B, "spirv_vs_relaxed_math", int64_t(1),
+     "no SM3 zero-multiply emulation in vertex shaders"},
+    {0x4D53085B, "spirv_texture_implicit_lod", true,
+     "2D texture fetches with the host's LOD"},
+    {0x4D53085B, "vulkan_fragment_shading_rate", true,
+     "shading 4x draws in the 1x surface once per 2x2 pixels"},
+    {0x4D53085B, "vulkan_depth_4x_as_1x", true,
+     "4x depth-only draws into the 1x surface of their samples"},
+    {0x4D53085B, "vulkan_samples_as_pixels_simple_ps", true,
+     "4x draws with simple pixel shaders into the 1x surface"},
+    {0x4D53085B, "vulkan_samples_as_pixels_coarse", true,
+     "4x draws with textures into the 1x surface, once per 2x2 pixels"},
+    {0x4D53085B, "vulkan_msaa_single_sample_storage", false,
+     "per-sample data in 4x surfaces"},
+    // Fable II: terrain alpha-blended layers rely on exact 20e4 float24 depth
+    // quantization in the pixel shader to avoid transparent/missing ground.
+    {0x4D5307F1, "depth_float24_convert_in_pixel_shader", true,
+     "float24 depth quantization prevents transparent terrain"},
+    // Spider-Man titles: screen-space / post-FX quads outside [0, 1] clip Z
+    // require depth clamping rather than near/far clipping.
+    {0x4156081C, "vulkan_depth_clamp_without_depth", true,
+     "Spider-Man: Web of Shadows screen-space draws outside depth range"},
+    {0x4156081C, "force_depth_clamp", true,
+     "Spider-Man: Web of Shadows depth clamp"},
+    {0x41560878, "vulkan_depth_clamp_without_depth", true,
+     "Spider-Man: Shattered Dimensions screen-space draws outside depth range"},
+    {0x41560878, "force_depth_clamp", true,
+     "Spider-Man: Shattered Dimensions depth clamp"},
+    {0x415608B1, "vulkan_depth_clamp_without_depth", true,
+     "Spider-Man: Edge of Time screen-space draws outside depth range"},
+    {0x415608B1, "force_depth_clamp", true,
+     "Spider-Man: Edge of Time depth clamp"},
+    // Peter Jackson's King Kong: inline APC delivery inside synchronous file
+    // reads deadlocks the audio/streaming worker.
+    {0x555307D3, "file_read_no_apc_inline", true,
+     "prevent inline APC delivery freeze during file reads"},
+    // WWE 2K14: ranged physical allocations must start at the requested low
+    // bound without the 4 KiB offset or match start crashes.
+    {0x545408B2, "ignore_offset_for_ranged_allocations", true,
+     "crash as a match starts"},
+    // WWE 2K15: ranged physical allocations must start at the requested low
+    // bound without the 4 KiB offset or entering a match deadlocks (#174).
+    {0x545408B6, "ignore_offset_for_ranged_allocations", true,
+     "GuestScheduler deadlock / 0 FPS freeze entering a match (#174)"},
+    // Battlefield 2: Modern Combat: reloads evicted EDRAM depth and uploads
+    // from pages marked no-access.
+    {0x454107DB, "depth_float24_convert_in_pixel_shader", true,
+     "black flickering ground polygons"},
+    {0x454107DB, "gpu_allow_invalid_upload_range", true,
+     "black flickering ground polygons"},
+    // Dead or Alive Xtreme 2: CPU reads back pages written by GPU resolves.
+    {0x544307D2, "clear_memory_page_state", true,
+     "garbled character select and intro"},
+    // FIFA 16: stadium shadow mask readback requires fast resolve copy to RAM.
+    {0x454109EE, "readback_resolve", "fast", "half of the pitch black"},
+    // FIFA Street (2012): indoor pitch surfaces render with green/black colors
+    // unless fast resolves are copied back to guest RAM (#114, #186).
+    {0x4541097B, "readback_resolve", "fast",
+     "indoor pitch surface requires fast resolve copy to RAM (#114, #186)"},
+    // Halo 3: software round-toward-zero in vertex shaders causes tree foliage
+    // and leaves to flicker between lit and dark shading every frame (#147).
+    {0x4D5307E6, "alu_round_toward_zero", false,
+     "vertex math with the host's rounding fixes foliage shading flicker (#147)"},
+    // Naruto: Rise of a Ninja: its worker thread 0x18 starts (8265BB68) by
+    // calling the routine at +0xEC of its object. When it ran on its
+    // creator's CPU right after its creation, the object held the thread's id
+    // but not yet the routine, and the call to address 0 crashed the game a
+    // few seconds after boot: 5 of 11 launches with cooperative fibers. As
+    // host threads, none in 5 launches, and 30 fps in 82% of a 6.5 minute
+    // session (POCO F7, 2026-10-29).
+    {0x555307E5, "guest_scheduler", false,
+     "a new thread calls its routine before its creator stores it"},
+    // Naruto: Rise of a Ninja: parking the poll loop at guest 822CBF18 causes
+    // repeated 90-second XObject::Wait stalls and unserviced XMA audio kicks
+    // (#78, confirmed freeze-free with park_memory_poll_loops = false).
+    {0x555307E5, "park_memory_poll_loops", false,
+     "parking memory poll loop at 822CBF18 causes repeated stalls (#78)"},
+    // Fight Night Champion: Marketplace DLC packages stay locked even with
+    // license_mask = -1 unless the signed-in profile reports SignedInToLive
+    // with an online XUID and Live user flags/privileges (#132).
+    {0x45410915, "live_signin", true,
+     "DLCs require an Xbox Live-signed-in profile"},
+    // Resonance of Fate: disabling software round-toward-zero and non-finite
+    // safe fmul eliminates white triangle artifacts across scenes (#149).
+    {0x53450839, "alu_round_toward_zero", false,
+     "white triangle artifacts resolved with host rounding (#149)"},
+    {0x53450839, "spirv_nonfinite_safe_fmul", false,
+     "white triangle artifacts resolved without non-finite safe fmul (#149)"},
+    // End of Eternity (Resonance of Fate JP/AS) and regional demo: mirror
+    // 0x53450839 quirks until the BUG-20 soundness fix is verified on hardware
+    // (#149).
+    {0x53450832, "alu_round_toward_zero", false,
+     "white triangle artifacts resolved with host rounding (#149)"},
+    {0x53450832, "spirv_nonfinite_safe_fmul", false,
+     "white triangle artifacts resolved without non-finite safe fmul (#149)"},
+    {0x5345883C, "alu_round_toward_zero", false,
+     "white triangle artifacts resolved with host rounding (#149)"},
+    {0x5345883C, "spirv_nonfinite_safe_fmul", false,
+     "white triangle artifacts resolved without non-finite safe fmul (#149)"},
+    // DiRT 3: Turnip's sysmem intra-submission cache-flush hazard blows out
+    // HDR rays/bloom on Adreno; sysmem,flushall fixes it cleanly at 30.03 FPS
+    // under default readback_resolve="uma" (POCO F7 hardware isolation,
+    // 2026-12-05). Proprietary Qualcomm/Mali drivers ignore TU_DEBUG.
+    {0x434D083D, "turnip_debug", "sysmem,flushall",
+     "Turnip sysmem intra-submission cache-flush hazard blows out HDR rays/bloom on Adreno; sysmem,flushall fixes it cleanly at 30 FPS under default uma"},
+    // Marvel: Ultimate Alliance 2: VSM shadow maps (k_16_16, exponent bias +10)
+    // resolve as signed integers and sample depth moments as integers,
+    // eliminating the black plaza shadow carpet (unsigned_fraction_warn 4->0,
+    // scaling_suppressed 8->0; POCO F7, 2026-12-05).
+    {0x4156082F, "resolve_fixed16_bias_copies_integers", true,
+     "VSM shadow maps (k_16_16, bias +10) resolve as signed integers"},
+    {0x4156082F, "texture_integer_num_format", true,
+     "VSM shadow maps sample depth moments as integers"},
+    // Left 4 Dead (GOTY): VGUI resolves small (< 64 KB) glyph textures and
+    // reads them back immediately on CPU; 'fast' avoids stale glyphs without
+    // any SIGSEGV-blocking hook (dfdx047/Xenolith f2703a878, Guard D1).
+    {0x45410830, "readback_resolve", "fast", "unreadable menu and HUD text"},
+    // Split/Second: on the Qualcomm proprietary driver, the host-mapped shared
+    // memory path breaks loading / geometry; keep zero-copy enabled there
+    // (dfdx047/Xenolith b1cbd0c49, Guard D9).
+    {0x425607E7, "shared_memory_zero_copy_qualcomm", true,
+     "the host-mapped shared memory path breaks it on Qualcomm proprietary",
+     IsQualcommProprietaryDriver},
 };
 
 // Same path/priority as a per-game config file.
 static bool ApplyOne(const Quirk& quirk) {
   if (!cvar::ConfigVars) {
+    return false;
+  }
+  if (quirk.host_condition && !quirk.host_condition()) {
+    return false;
+  }
+  if (std::strcmp(quirk.cvar, "vulkan_texture_load_to_image") == 0 &&
+      std::holds_alternative<bool>(quirk.value) && std::get<bool>(quirk.value) &&
+      !IsTurnipAdreno750OrNewer()) {
+    XELOGI("Skipping game quirk '{}' for {:08X}: preserving AFBC/UBWC outside "
+           "Turnip Adreno >= 750",
+           quirk.cvar, quirk.title_id);
     return false;
   }
   auto it = cvar::ConfigVars->find(quirk.cvar);
@@ -430,6 +717,11 @@ static bool ApplyOne(const Quirk& quirk) {
 }
 
 size_t Apply(uint32_t title_id) {
+  {
+    std::lock_guard<std::mutex> lock(QuirkStateMutex());
+    g_active_quirk_title_id = title_id;
+    UserGameConfigKeys().clear();
+  }
   size_t applied = 0;
   for (const auto& quirk : kQuirks) {
     if (quirk.title_id != title_id) {
@@ -438,6 +730,45 @@ size_t Apply(uint32_t title_id) {
     if (ApplyOne(quirk)) {
       XELOGI("Game quirk for {:08X}: {} ({})", title_id, quirk.cvar,
              quirk.note);
+      ++applied;
+    }
+  }
+  return applied;
+}
+
+void RecordUserGameConfigOverride(const char* cvar_name) {
+  if (!cvar_name || !cvar_name[0]) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(QuirkStateMutex());
+  UserGameConfigKeys().insert(cvar_name);
+}
+
+size_t ApplyDeferredHostQuirks() {
+  uint32_t title_id = 0;
+  std::unordered_set<std::string> user_keys;
+  {
+    std::lock_guard<std::mutex> lock(QuirkStateMutex());
+    title_id = g_active_quirk_title_id;
+    user_keys = UserGameConfigKeys();
+  }
+  if (!title_id) {
+    return 0;
+  }
+  size_t applied = 0;
+  for (const auto& quirk : kQuirks) {
+    if (quirk.title_id != title_id || !quirk.host_condition) {
+      continue;
+    }
+    if (user_keys.count(quirk.cvar) > 0) {
+      XELOGI("Skipping deferred host quirk '{}' for {:08X}: overridden by "
+             "per-game config file",
+             quirk.cvar, title_id);
+      continue;
+    }
+    if (ApplyOne(quirk)) {
+      XELOGI("Deferred host game quirk for {:08X}: {} ({})", title_id,
+             quirk.cvar, quirk.note);
       ++applied;
     }
   }

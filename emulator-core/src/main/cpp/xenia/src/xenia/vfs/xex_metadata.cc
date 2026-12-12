@@ -9,14 +9,19 @@
 
 #include "xenia/vfs/xex_metadata.h"
 
+#include <cstddef>
 #include <cstring>
 #include <fstream>
 #include <vector>
 
 #include "third_party/fmt/include/fmt/format.h"
 #include "xenia/base/byte_order.h"
+#include "xenia/base/string.h"
 #include "xenia/kernel/util/xex2_info.h"
 #include "xenia/kernel/util/xex2_util.h"
+#if XE_PLATFORM_ANDROID || XE_PLATFORM_xendroid
+#include "xenia/vfs/saf_tree_device.h"
+#endif
 
 namespace xe {
 namespace vfs {
@@ -98,6 +103,18 @@ toml::table XexMetadata::ToToml() const {
   return root;
 }
 
+bool XexMetadata::RunsFromPackageOnly() const {
+  constexpr uint32_t kDiscMedia = XEX_MEDIA_DVD_X2 | XEX_MEDIA_DVD_CD |
+                                  XEX_MEDIA_DVD_5 | XEX_MEDIA_DVD_9 |
+                                  XEX_MEDIA_SVOD;
+  constexpr uint32_t kPackageMedia =
+      XEX_MEDIA_INSECURE_PACKAGE | XEX_MEDIA_SAVEGAME_PACKAGE |
+      XEX_MEDIA_LOCALLY_SIGNED_PACKAGE | XEX_MEDIA_LIVE_SIGNED_PACKAGE |
+      XEX_MEDIA_XBOX_PACKAGE;
+  return (allowed_media_types & kPackageMedia) &&
+         !(allowed_media_types & kDiscMedia);
+}
+
 std::optional<XexMetadata> ExtractXexMetadata(const uint8_t* data,
                                               size_t size) {
   if (size < sizeof(xex2_header)) {
@@ -140,6 +157,16 @@ std::optional<XexMetadata> ExtractXexMetadata(const uint8_t* data,
     metadata.disc_count = exec_info->disc_count;
   }
 
+  size_t media_offset =
+      size_t(header->security_offset) +
+      (format == XexFormat::kXex2
+           ? offsetof(xex2_security_info, allowed_media_types)
+           : offsetof(xex1_security_info, allowed_media_types));
+  if (media_offset + sizeof(uint32_t) <= header_size) {
+    metadata.allowed_media_types =
+        *reinterpret_cast<const xe::be<uint32_t>*>(data + media_offset);
+  }
+
   xex2_opt_original_pe_name* pe_name = nullptr;
   if (GetXexOptHeader(header, XEX_HEADER_ORIGINAL_PE_NAME, &pe_name) &&
       pe_name) {
@@ -171,6 +198,37 @@ std::optional<XexMetadata> ExtractXexMetadata(const uint8_t* data,
 
 std::optional<XexMetadata> ExtractXexMetadata(
     const std::filesystem::path& path) {
+#if XE_PLATFORM_ANDROID || XE_PLATFORM_xendroid
+  const std::string path_utf8 = xe::path_to_utf8(path);
+  if (saf::IsSafContentUri(path_utf8)) {
+    auto handle = saf::OpenUriFileHandle(path_utf8);
+    if (!handle) {
+      return std::nullopt;
+    }
+    xex2_header base_header;
+    size_t got = 0;
+    if (!handle->Read(0, &base_header, sizeof(base_header), &got) ||
+        got != sizeof(base_header)) {
+      return std::nullopt;
+    }
+    const uint32_t magic = base_header.magic;
+    if (magic != kXex2Signature && magic != kXex1Signature) {
+      return std::nullopt;
+    }
+    const uint32_t header_size = base_header.header_size;
+    const uint64_t file_size = saf::QueryUriFileSize(path_utf8);
+    if (header_size < sizeof(xex2_header) || header_size > file_size) {
+      return std::nullopt;
+    }
+    std::vector<uint8_t> header_data(header_size);
+    if (!handle->Read(0, header_data.data(), header_size, &got) ||
+        got != header_size) {
+      return std::nullopt;
+    }
+    return ExtractXexMetadata(header_data.data(), header_data.size());
+  }
+#endif
+
   std::ifstream file(path, std::ios::binary);
   if (!file) {
     return std::nullopt;

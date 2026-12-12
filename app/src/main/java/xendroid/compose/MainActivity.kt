@@ -8,6 +8,7 @@ import android.util.Log
 import android.view.KeyEvent
 import android.annotation.SuppressLint
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.Box
@@ -34,9 +35,7 @@ import xendroid.compose.ui.library.ACTION_LAUNCH_GAME
 import xendroid.compose.ui.library.EXTRA_GAME_URI
 import xendroid.compose.core.SessionLogs
 import xendroid.compose.saves.BackupSync
-import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.launch
 import xendroid.compose.ui.AppNavHost
 import xendroid.compose.ui.theme.UiScale
 import xendroid.compose.ui.theme.UiScaleStore
@@ -108,6 +107,9 @@ class MainActivity : ComponentActivity() {
     // implementation class RestrictTo, but overriding the platform callback is valid.
     @SuppressLint("RestrictedApi")
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        // #76: who has played, before any screen takes the event (the controller test does).
+        if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 &&
+            event.keyCode != KeyEvent.KEYCODE_BACK) noteControllerUse(event)
         // U05: the controller test sees controllers raw and alone.
         if (xendroid.compose.gamepad.GamepadCapture.listener?.invoke(event) == true) return true
         // U04: A clicks and B goes back, or the other way round when the user swapped them.
@@ -130,8 +132,22 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun dispatchGenericMotionEvent(event: android.view.MotionEvent): Boolean {
+        if (event.source and android.view.InputDevice.SOURCE_JOYSTICK == android.view.InputDevice.SOURCE_JOYSTICK) {
+            val axes = xendroid.compose.gamepad.AnalogTriggers.readPadAxes(event)
+            val plays = xendroid.compose.gamepad.PadPlay.plays(
+                axes.lx, axes.ly, axes.rx, axes.ry, axes.lt, axes.rt, axes.hatX, axes.hatY)
+            if (plays) noteControllerUse(event)
+        }
         if (xendroid.compose.gamepad.GamepadCapture.listener?.invoke(event) == true) return true
         return super.dispatchGenericMotionEvent(event)
+    }
+
+    /** #76: a controller that plays, in [xendroid.compose.gamepad.ControllerUse]'s order. */
+    private fun noteControllerUse(event: android.view.InputEvent) {
+        val device = event.device ?: return
+        if (xendroid.compose.ui.design.Gamepads.isController(device)) {
+            xendroid.compose.gamepad.ControllerUse.note(device.descriptor ?: "device:${device.id}")
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -216,7 +232,10 @@ class MainActivity : ComponentActivity() {
 
         val container = AppContainer(applicationContext)
 
-        enableEdgeToEdge()
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+        )
 
        setContent {
             // Controller mode follows a controller connecting and disconnecting (Automatic).

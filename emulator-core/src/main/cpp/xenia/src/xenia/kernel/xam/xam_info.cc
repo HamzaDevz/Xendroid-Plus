@@ -188,11 +188,20 @@ DECLARE_XAM_EXPORT1(XamBuildXamResourceLocator, kNone, kImplemented);
 dword_result_t XamGetCachedTitleName_entry(dword_t title_id,
                                            dword_t title_name_address,
                                            lpdword_t title_name_length_ptr) {
+  if (!title_name_address || !title_name_length_ptr) {
+    return X_ERROR_INVALID_PARAMETER;
+  }
+
   char16_t* title_name_ptr =
       kernel_state()->memory()->TranslateVirtual<char16_t*>(title_name_address);
+  // The length is in/out: the buffer capacity in characters in, the name
+  // length including the terminator out.
+  const uint32_t buffer_count = *title_name_length_ptr;
 
   if (!title_id) {
-    *title_name_ptr = 0;
+    if (buffer_count) {
+      *title_name_ptr = 0;
+    }
     *title_name_length_ptr = 1;
 
     return X_ERROR_INVALID_PARAMETER;
@@ -204,11 +213,12 @@ dword_result_t XamGetCachedTitleName_entry(dword_t title_id,
       kernel_state()->emulator()->game_info_database()->GetTitleName());
 
   xe::string_util::copy_and_swap_truncating(title_name_ptr, title_name,
-                                            title_name.size() + 1);
+                                            buffer_count);
 
-  *title_name_length_ptr = title_name.size() + 1;
+  *title_name_length_ptr = static_cast<uint32_t>(title_name.size() + 1);
 
-  return X_ERROR_SUCCESS;
+  return buffer_count < title_name.size() + 1 ? X_ERROR_INSUFFICIENT_BUFFER
+                                              : X_ERROR_SUCCESS;
 }
 DECLARE_XAM_EXPORT1(XamGetCachedTitleName, kNone, kImplemented);
 
@@ -513,6 +523,14 @@ dword_result_t RtlSleep_entry(dword_t dwMilliseconds, dword_t bAlertable) {
   delay = dwMilliseconds == -1 ? LLONG_MAX
                                : static_cast<int64_t>(-10000) * dwMilliseconds;
 
+  XThread* self = XThread::GetCurrentFiberThread();
+  XThread::ScopedCheckpointYield yield_scope(
+      self, XThread::CheckpointYieldKind::kDelay,
+      XThread::CheckpointWaitReturnKind::kNtStatus);
+  if (self) {
+    self->checkpoint_yield().is_rtl_sleep = true;
+  }
+
   X_STATUS result = xboxkrnl::KeDelayExecutionThread(MODE::UserMode, bAlertable,
                                                      &delay, nullptr);
 
@@ -533,6 +551,13 @@ DECLARE_XAM_EXPORT1(SleepEx, kNone, kImplemented);
 
 // https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-sleep
 void Sleep_entry(dword_t dwMilliseconds) {
+  XThread* self = XThread::GetCurrentFiberThread();
+  XThread::ScopedCheckpointYield yield_scope(
+      self, XThread::CheckpointYieldKind::kDelay,
+      XThread::CheckpointWaitReturnKind::kVoid);
+  if (self) {
+    self->checkpoint_yield().is_rtl_sleep = true;
+  }
   RtlSleep_entry(dwMilliseconds, false);
 }
 DECLARE_XAM_EXPORT1(Sleep, kNone, kImplemented);
@@ -571,7 +596,7 @@ DECLARE_XAM_EXPORT1(GetLastError, kNone, kImplemented);
 dword_result_t GetModuleHandleA_entry(lpstring_t module_name) {
   xe::be<uint32_t> module_ptr = 0;
   const X_STATUS error_code = xe::kernel::xboxkrnl::XexGetModuleHandle(
-      module_name.value(), &module_ptr);
+      module_name ? module_name.value() : "", &module_ptr);
 
   if (XFAILED(error_code)) {
     RtlSetLastNTError_entry(error_code);
@@ -656,36 +681,51 @@ dword_result_t GetCurrentThreadId_entry() {
 }
 DECLARE_XAM_EXPORT1(GetCurrentThreadId, kNone, kImplemented);
 
-qword_result_t XapiFormatTimeOut_entry(lpqword_t result,
-                                       dword_t dwMilliseconds) {
-  if (dwMilliseconds == -1) {
+// Returns timeout, or null for INFINITE.
+static uint64_t* XapiFormatTimeOut(uint64_t* timeout, uint32_t milliseconds) {
+  if (milliseconds == UINT32_MAX) {
+    return nullptr;
+  }
+  *timeout = static_cast<int64_t>(-10000) * milliseconds;
+  return timeout;
+}
+
+// Returns r3 as the caller passed it, upper half included.
+qword_result_t XapiFormatTimeOut_entry(lpqword_t result, dword_t dwMilliseconds,
+                                       const ppc_context_t& ctx) {
+  uint64_t timeout;
+  if (!XapiFormatTimeOut(&timeout, dwMilliseconds)) {
     return 0;
   }
-
-  *result = static_cast<int64_t>(-10000) * dwMilliseconds;
-  return result.host_address();
+  *result = timeout;
+  return ctx->r[3];
 }
 DECLARE_XAM_EXPORT1(XapiFormatTimeOut, kNone, kImplemented);
 
 dword_result_t WaitForSingleObjectEx_entry(dword_t hHandle,
                                            dword_t dwMilliseconds,
                                            dword_t bAlertable) {
-  // TODO(Gliniak): Figure it out to be less janky.
   uint64_t timeout;
-  uint64_t* timeout_ptr = reinterpret_cast<uint64_t*>(
-      static_cast<uint64_t>(XapiFormatTimeOut_entry(&timeout, dwMilliseconds)));
+  uint64_t* timeout_ptr = XapiFormatTimeOut(&timeout, dwMilliseconds);
+  // The kernel takes alertable as a BOOLEAN.
+  const uint8_t alertable = uint8_t(bAlertable);
+  XThread::ScopedCheckpointYield yield_scope(
+      XThread::GetCurrentFiberThread(),
+      XThread::CheckpointYieldKind::kSingleWait,
+      XThread::CheckpointWaitReturnKind::kWin32Wait);
 
   X_STATUS result =
-      xboxkrnl::NtWaitForSingleObjectEx(hHandle, 1, bAlertable, timeout_ptr);
+      xboxkrnl::NtWaitForSingleObjectEx(hHandle, 1, alertable, timeout_ptr);
 
   while (bAlertable && result == X_STATUS_ALERTED) {
     result =
-        xboxkrnl::NtWaitForSingleObjectEx(hHandle, 1, bAlertable, timeout_ptr);
+        xboxkrnl::NtWaitForSingleObjectEx(hHandle, 1, alertable, timeout_ptr);
   }
 
-  RtlSetLastNTError_entry(result);
-  result = -1;
-
+  if (int32_t(result) < 0) {
+    RtlSetLastNTError_entry(result);
+    return -1;
+  }
   return result;
 }
 DECLARE_XAM_EXPORT1(WaitForSingleObjectEx, kNone, kImplemented);
@@ -814,22 +854,6 @@ void XamGetActiveDashAppInfo_entry(pointer_t<X_DASH_APP_INFO> dash_app) {
               sizeof(X_DASH_APP_INFO));
 }
 DECLARE_XAM_EXPORT1(XamGetActiveDashAppInfo, kNone, kImplemented);
-
-dword_result_t XamGetDashBackstackData_entry(
-    pointer_t<X_DASH_BACKSTACK_DATA> backstack_data, lpdword_t count) {
-  auto xam_state_ = kernel_state()->xam_state();
-  uint32_t total = xam_state_->dash_backstack_nodes_count_;
-  if (total) {
-    if (*count <= total) {
-      total = *count;
-    }
-    std::memcpy(backstack_data, &xam_state_->dash_backstack_data_,
-                sizeof(X_DASH_BACKSTACK_DATA) * total);
-    xam_state_->dash_backstack_nodes_count_ = 0;
-  }
-  return X_ERROR_SUCCESS;
-}
-DECLARE_XAM_EXPORT1(XamGetDashBackstackData, kNone, kImplemented);
 
 void XampWebInstrumentationSetProfileCounts_entry(dword_t live_profiles,
                                                   dword_t local_profiles,

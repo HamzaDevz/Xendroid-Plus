@@ -11,6 +11,8 @@
 #define XENIA_GPU_COMMAND_PROCESSOR_H_
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <deque>
 #include <functional>
@@ -24,17 +26,29 @@
 #include <array>
 #include <vector>
 
+#include "../../../../xe_live_bench_logic.h"
+#include "xenia/base/cvar.h"
 #include "xenia/base/guest_gpu_progress.h"
 #include "xenia/base/math.h"
 #include "xenia/base/ring_buffer.h"
+#include "xenia/gpu/page_watch_refcount.h"
+#include "xenia/gpu/pm4_ib_cache.h"
+#include "xenia/gpu/pm4_noop_filter.h"
+#include "xenia/gpu/recent_resolve_sig_set.h"
 #include "xenia/gpu/register_file.h"
+#include "xenia/gpu/tiling_band_draw_set.h"
+#include "xenia/gpu/tiling_band_merge_logic.h"
 #include "xenia/gpu/trace_writer.h"
 #include "xenia/gpu/xenos.h"
 #include "xenia/gpu/xenos_zpd_report.h"
+#include "xenia/gpu/zpd_strict_watch_logic.h"
 #include "xenia/kernel/xthread.h"
 #include "xenia/memory.h"
 #include "xenia/ui/presentation_runtime.h"
 #include "xenia/ui/presenter.h"
+
+DECLARE_bool(vulkan_pm4_noop_reg_filter_4wide);
+DECLARE_bool(pm4_indirect_buffer_cache);
 
 namespace xe {
 
@@ -45,6 +59,8 @@ namespace gpu {
 enum class GPUSetting {
   ClearMemoryPageState,
   MemexportAwaitFences,
+  MemexportAwaitPixelExports,
+  MemexportAwaitVertexExports,
 };
 
 enum class ReadbackResolveMode {
@@ -69,6 +85,8 @@ enum class ZPDMode {
 
 void SaveGPUSetting(GPUSetting setting, uint64_t value);
 bool GetGPUSetting(GPUSetting setting);
+bool IsMemexportAwaited(bool used_vertex, bool used_pixel);
+ReadbackResolveMode GetReadbackResolveMode();
 
 // Shared pool capacity for D3D12 and Vulkan.
 constexpr uint32_t kZPDQueryPoolCapacity = 8192;
@@ -141,32 +159,45 @@ class CommandProcessor {
   // skipped, and the backend draws the first band's into render targets as
   // tall as the screen and resolves each band from its rows.
   void OnBinSelectWritten();
+  void CommitPendingBinSelect();
+  void CommitPendingBinSelectIfDirty() {
+    if (tiling_band_select_dirty_) {
+      CommitPendingBinSelect();
+    }
+  }
+  void EndTilingBandSequence(bool reset_learned_hint = false);
+  void OnTilingBandEndFrame();
+  void FlushTilingBandStats();
+  void SyncTilingBandStateMirrors();
   // Whether to issue the draw packet just read (false - drawn in an earlier
   // band).
   bool PrepareTilingBandDraw();
-  // The band being executed: 0 for the first, -1 outside the bands.
+  // Full state machine (64-bit lazy bin_select, non-destructive pause, lazy
+  // band-row latch, physical Y-band indexing via -window_y_offset).
+  tiling_bands::TilingBandSequenceState tiling_band_state_;
+  // Hot-path mirrors of tiling_band_state_ read by PM4 decoder templates:
+  // logical band index (0 for the first, -1 outside any tiling sequence).
   int32_t tiling_band_ = -1;
-  uint32_t tiling_band_select_ = 0;
-  // Incremented when the first band starts.
+  uint64_t tiling_band_select_ = 0;
+  bool tiling_band_select_dirty_ = false;
+  bool tiling_band_paused_ = false;
+  // Incremented when a new band sequence starts.
   uint32_t tiling_band_sequence_ = 0;
   // Cleared by the backend (DisableTilingBandMerge) when the bands of this
   // frame can't be merged.
   bool tiling_band_merge_ok_ = false;
-  // The current draw is first executed in tiling_band_ > 0.
+  // Per-draw outputs computed by PrepareTilingBandDraw() and consumed by the
+  // backend (preserved across recursive async-pipeline IssueDraw retries).
   bool tiling_band_draw_from_later_band_ = false;
+  bool tiling_band_draw_participates_ = false;
+  bool tiling_band_draw_per_band_only_ = false;
+  uint32_t tiling_band_draw_physical_band_ = 0;
+  uint32_t tiling_band_draw_y_offset_cp_ = 0;
   // The draws of the current band sequence: open addressing with the
-  // sequence's epoch beside each key, so a new sequence clears it in O(1) (an
-  // unordered_set allocated a node per draw, ~2% of this thread's instructions
-  // at ~2900 draws per frame).
-  struct TilingBandDrawSet {
-    std::vector<uint64_t> keys;
-    std::vector<uint32_t> epochs;
-    uint32_t count = 0;
-    uint32_t epoch = 0;
-    // Returns whether the key wasn't in the current sequence yet.
-    bool Insert(uint64_t key);
-    void Clear();
-  };
+  // sequence's epoch and first_band beside each key (tiling_band_draw_set.h),
+  // so a new sequence clears in O(1) and intra-band replays in later bands
+  // still execute while earlier-band duplicates are skipped.
+  using TilingBandDrawSet = xe::gpu::TilingBandDrawSet;
   // By the guest address right past each draw packet, and with
   // merge_tiling_bands_call_sites the indirect buffer calls made inside the
   // replayed scene on the way to it.
@@ -187,6 +218,21 @@ class CommandProcessor {
   static constexpr uint32_t kTilingBandMaxCallDepth = 16;
   std::array<uint32_t, kTilingBandMaxCallDepth> ib_call_sites_{};
   uint32_t ib_call_depth_ = 0;
+
+  // The last packets read, for the log when one can't be executed: a command
+  // stream gone out of step otherwise only shows where it ended up, not the
+  // packet that took it there.
+  struct RecentPacket {
+    uint32_t address;  // Guest physical address of the header.
+    uint32_t header;
+    uint32_t depth;  // 0 in the primary buffer, n inside n indirect ones.
+  };
+  static constexpr uint32_t kRecentPacketCount = 64;
+  std::array<RecentPacket, kRecentPacketCount> recent_packets_{};
+  uint32_t recent_packets_read_ = 0;
+  // Logs those packets and the dwords around the last one, for the buffer
+  // being read.
+  void LogUnexecutablePacket(bool primary);
   uint32_t tiling_band_call_depth_ = 0;
   // merge_tiling_bands_log: per band sequence, the draws looked at, the ones
   // skipped as drawn in an earlier band, and the ones in a later band the
@@ -203,14 +249,42 @@ class CommandProcessor {
 
  public:
   bool tiling_band_merge_active() const {
+    return tiling_band_ >= 0 && !tiling_band_paused_ && tiling_band_merge_ok_;
+  }
+  bool tiling_band_paused() const {
+    return tiling_band_ >= 0 && tiling_band_paused_;
+  }
+  bool tiling_band_resolve_active() const {
     return tiling_band_ >= 0 && tiling_band_merge_ok_;
   }
   int32_t tiling_band() const { return tiling_band_; }
   uint32_t tiling_band_sequence() const { return tiling_band_sequence_; }
+  uint32_t tiling_band_rows() const { return tiling_band_state_.band_rows; }
+  uint32_t tiling_band_resolve_y_offset() const {
+    return tiling_band_state_.active_y_offset;
+  }
   bool tiling_band_draw_from_later_band() const {
     return tiling_band_draw_from_later_band_;
   }
-  void DisableTilingBandMerge() { tiling_band_merge_ok_ = false; }
+  bool tiling_band_draw_participates() const {
+    return tiling_band_draw_participates_;
+  }
+  bool tiling_band_draw_per_band_only() const {
+    return tiling_band_draw_per_band_only_;
+  }
+  void MarkTilingBand0ResolvedTarget(bool is_depth, uint32_t edram_base) {
+    tiling_band_state_.MarkBand0ResolvedTarget(is_depth, edram_base);
+  }
+  uint32_t tiling_band_draw_physical_band() const {
+    return tiling_band_draw_physical_band_;
+  }
+  uint32_t tiling_band_draw_y_offset() const {
+    return tiling_band_draw_y_offset_cp_;
+  }
+  void DisableTilingBandMerge() {
+    tiling_band_merge_ok_ = false;
+    tiling_band_state_.merge_ok = false;
+  }
 
  public:
   enum class SwapPostEffect {
@@ -223,7 +297,16 @@ class CommandProcessor {
                    kernel::KernelState* kernel_state);
   virtual ~CommandProcessor();
   uint32_t counter() const { return counter_; }
-  void increment_counter() { counter_++; }
+  // The guest vblank pull is on for this session and ZeroFG is live: the
+  // vblank limiter then waits on pull requests instead of sleeping.
+  bool GuestVblankPullActive() const {
+    return guest_vblank_pull_enabled_ && GuestPacingLive();
+  }
+  void increment_counter() {
+    counter_++;
+    vblank_probe_last_vblank_ns_.store(VblankProbeNowNs(),
+                                       std::memory_order_relaxed);
+  }
 
   Shader* active_vertex_shader() const { return active_vertex_shader_; }
   Shader* active_pixel_shader() const { return active_pixel_shader_; }
@@ -234,6 +317,12 @@ class CommandProcessor {
   virtual bool Initialize();
   virtual void Shutdown();
 
+  // Waits until the worker thread has finished SetupContext and reached its
+  // command loop, at most for the timeout. Returns whether it did. Guest
+  // command buffers written before that sit unconsumed in the ring, unlike on
+  // hardware, where the command processor drains them right away.
+  bool WaitForWorkerReady(std::chrono::milliseconds timeout);
+
   virtual std::string GetTitleStateSuffix() const { return {}; }
 
   void CallInThread(std::function<void()> fn);
@@ -241,10 +330,25 @@ class CommandProcessor {
   virtual void ClearCaches();
   virtual void InvalidateGpuMemory();
   virtual void ClearReadbackBuffers();
+  // Synchronizes all submitted GPU work and flushes frame/submission timing
+  // counters (used by TraceBench between loops/ABBA blocks).
+  virtual void WaitUntilGpuIdleForBench() {}
 
-  // Get cached readback resolve mode (avoids string parsing every frame)
+  TraceWriter& trace_writer() { return trace_writer_; }
+
+  SharedPageWatchRefcount* shared_page_watch_refcount() {
+    return &shared_page_watch_refcount_;
+  }
+  const SharedPageWatchRefcount* shared_page_watch_refcount() const {
+    return &shared_page_watch_refcount_;
+  }
+
+  // Get cached readback resolve mode (avoids string parsing every frame; uses
+  // the shared atomic cache invalidated by InvalidateConfigModeCaches so
+  // per-game config and game_quirks overrides applied after CommandProcessor
+  // construction take effect immediately).
   ReadbackResolveMode GetReadbackResolveMode() const {
-    return cached_readback_resolve_mode_;
+    return xe::gpu::GetReadbackResolveMode();
   }
 
   // Set readback resolve mode (updates both cvar and cached value). With
@@ -296,9 +400,10 @@ class CommandProcessor {
   bool AwaitMemexportReadbacks(const char* reason) { return false; }
   bool MemexportReadbacksPending() const { return false; }
 
-  void RestoreRegisters(uint32_t first_register,
-                        const uint32_t* register_values,
-                        uint32_t register_count, bool execute_callbacks);
+  virtual void RestoreRegisters(uint32_t first_register,
+                                const uint32_t* register_values,
+                                uint32_t register_count,
+                                bool execute_callbacks);
   void RestoreGammaRamp(
       const reg::DC_LUT_30_COLOR* new_gamma_ramp_256_entry_table,
       const reg::DC_LUT_PWL_DATA* new_gamma_ramp_pwl_rgb,
@@ -317,13 +422,32 @@ class CommandProcessor {
   bool is_paused() const { return paused_; }
   void Pause();
   void Resume();
+  // Strict checkpoint synchronization for XSAV Save/Restore: returns true only
+  // once the worker is confirmed parked on pause_resume_event_ under the active
+  // Pause(). Protects against Pause()'s bounded UI-thread timeout.
+  bool WaitForWorkerParkedForCheckpoint(std::chrono::milliseconds timeout);
+  void RequestMarkPauseYield(uint64_t timeout_ns = 2'000'000'000ULL);
+  void ClearMarkPauseYield();
+  bool ShouldYieldForMarkPause() {
+    if (XE_LIKELY(!mark_pause_yield_gate_.IsArmedFast())) {
+      return false;
+    }
+    return ShouldYieldForMarkPauseSlow();
+  }
+  uint64_t frame_stats_reset_epoch() const { return frame_stats_reset_epoch_; }
+  void RebindHostThreadHandle();
   // Times Resume() ended a pause, for state to restore after one.
   uint32_t resume_count() const {
     return resume_count_.load(std::memory_order_relaxed);
   }
 
-  bool Save(ByteStream* stream);
-  bool Restore(ByteStream* stream);
+  virtual bool CanSaveOrRestoreState(
+      std::string* reject_reason = nullptr) const {
+    (void)reject_reason;
+    return true;
+  }
+  virtual bool Save(ByteStream* stream);
+  virtual bool Restore(ByteStream* stream);
 
  protected:
   struct IndexBufferInfo {
@@ -367,6 +491,7 @@ class CommandProcessor {
     uint64_t wait_reg_mem_unmet = 0;
     uint64_t wait_reg_mem_ns = 0;
     uint64_t interval_ns = 0;  // sum of swap-to-swap intervals
+    uint64_t interval_samples = 0;
     uint64_t interval_max_ns = 0;
     // Intervals over 37, 50 and 70 ms (1.1x, 1.5x and 2.1x the 33.3 ms of a
     // 30 fps frame): the stutter an average hides.
@@ -375,6 +500,7 @@ class CommandProcessor {
     uint64_t last_report_ns = 0;
   };
   FrameTimeStats frame_time_stats_;
+  uint64_t frame_stats_reset_epoch_ = 0;
   static uint64_t FrameStatsNow();
   // Returns 0 (and skips the clock read) when the breakdown is disabled.
   uint64_t FrameStatsBegin();
@@ -384,6 +510,10 @@ class CommandProcessor {
   void FrameStatsEndDraw(uint64_t begin_ns);
   void FrameStatsEndWaitRegMem(uint64_t begin_ns);
   void FrameStatsEndSwap(uint64_t begin_ns);
+  // Resets GpuFrame and ADPF frame-interval accumulators after a pause or XSAV
+  // restore so parked wall-clock time never contaminates the first post-resume
+  // reporting window.
+  void ResetFrameStatsAfterResume();
 
   // gpu_performance_hint (Android ADPF): the command thread's work per guest
   // frame - the frame interval minus its waits - reported at each swap.
@@ -488,6 +618,15 @@ class CommandProcessor {
   void WorkerThreadMain();
   virtual bool SetupContext() = 0;
   virtual void ShutdownContext() = 0;
+  // Called on the GPU Commands thread inside Pause() before signalling the
+  // caller's fence and parking on pause_resume_event_. Backends with an
+  // asynchronous submit worker override this to drain queued submissions so no
+  // vkQueueSubmit or command-buffer replay races with onPause, surface
+  // recreation, or savestate Save/Load.
+  virtual void OnPause() {}
+  // Called on the GPU Commands thread immediately after waking from
+  // pause_resume_event_ in Pause(), before any post-resume packets execute.
+  virtual void OnResume();
   // rarely needed, most register writes have no special logic here
   XE_NOINLINE
   void HandleSpecialRegisterWrite(uint32_t index, uint32_t value);
@@ -498,6 +637,23 @@ class CommandProcessor {
   XE_FORCEINLINE
   virtual void WriteRegistersFromMem(uint32_t start_index, uint32_t* base,
                                      uint32_t num_registers);
+
+  // Host-endian (pre-swapped) register range write used by PM4 IB cache replay.
+  // Applies the 4-wide NEON/scalar no-op filter when
+  // vulkan_pm4_noop_reg_filter_4wide is enabled without pre-mutating
+  // register_file_->values[] before WriteRegister().
+  virtual void WriteRegistersHostEndian(uint32_t start_index,
+                                        const uint32_t* host_values,
+                                        uint32_t num_registers);
+
+  static std::pair<uint32_t, uint32_t> Pm4IbWatchInvalidationThunk(
+      void* context_ptr, uint32_t physical_address_start, uint32_t length,
+      bool exact_range);
+  void EnsurePm4IbWatchRegistered();
+  void ShutdownPm4IbCache();
+  void InvalidatePm4IbCache();
+  void OnPm4IbMemoryInvalidated(uint32_t physical_address, uint32_t length);
+  void OnPm4IbCacheEndFrame();
 
   XE_FORCEINLINE
   virtual void WriteRegisterRangeFromRing(xe::RingBuffer* ring, uint32_t base,
@@ -571,10 +727,19 @@ class CommandProcessor {
 
   // One active guest report slot. May span multiple host query segments split
   // across submissions or render passes, final value is the normalized sum.
+  struct ZPDQueryCounts {
+    uint64_t total = 0;
+    uint64_t z_pass = 0;
+    uint64_t z_fail = 0;
+    uint64_t stencil_fail = 0;
+  };
+
   struct ZPDReport {
     // Guest sample count. Each segment is normalized by its own scale area
     // when it resolves.
     uint64_t accumulated_samples = 0;
+    ZPDQueryCounts accumulated_counts{};
+    bool has_full_counters = false;
     // Submission of the first closed segment.
     uint64_t first_segment_end_submission = 0;
     // Submission containing the most recently closed segment's resolve.
@@ -592,6 +757,58 @@ class CommandProcessor {
     // Distinguishes "we resolved to zero" from "we have no cached value yet".
     bool has_cached_delta = false;
     bool ended = false;
+  };
+
+  // VIZ_QUERY (64 visibility IDs, adapted from xenia-edge 692cd59cf).
+  static constexpr uint64_t kInvalidVIZGeneration = 0;
+  static constexpr uint32_t kVIZQueryCount = 64;
+  // 32-bit ReportHandles with bit 31 set encode (id in bits 25..30, non-zero
+  // 25-bit generation in bits 0..24) so VIZ segments can share backend query
+  // resolve plumbing without widening ReportHandle.
+  static constexpr ReportHandle kVIZReportHandleBit = UINT32_C(1) << 31;
+  static constexpr uint32_t kVIZGenerationMask = (UINT32_C(1) << 25) - 1;
+  static constexpr bool IsVIZReportHandle(ReportHandle handle) {
+    return (handle & kVIZReportHandleBit) != 0;
+  }
+  static constexpr ReportHandle MakeVIZReportHandle(uint32_t id,
+                                                    uint64_t generation) {
+    return kVIZReportHandleBit | ((id & 0x3Fu) << 25) |
+           (uint32_t(generation) & kVIZGenerationMask);
+  }
+  static constexpr uint32_t GetVIZIdFromHandle(ReportHandle handle) {
+    return (handle >> 25) & 0x3Fu;
+  }
+  static constexpr uint64_t GetVIZGenerationFromHandle(ReportHandle handle) {
+    return uint64_t(handle & kVIZGenerationMask);
+  }
+
+  struct VIZQuery {
+    uint64_t generation = kInvalidVIZGeneration;
+    uint64_t last_segment_end_submission = 0;
+    uint32_t pending_segments = 0;
+    bool active = false;
+    bool surveyed = false;
+    bool fallback = false;
+    bool accumulated_visible = false;
+    bool resolved = true;
+    bool visible = true;
+    bool predicate_armed = false;
+  };
+
+  struct VIZDrawPredicate {
+    uint32_t id = 0;
+    uint64_t generation = kInvalidVIZGeneration;
+  };
+
+  // Non-blocking guest fence / interrupt signal queue held behind in-flight
+  // vertex shader memexport submissions (adapted from xenia-edge 31a696a9a +
+  // 409ca81a3, BSD-3-Clause).
+  struct HeldGuestSignal {
+    uint8_t* destination = nullptr;
+    uint32_t physical_address = 0;
+    uint32_t value = 0;
+    uint64_t submission = 0;
+    std::chrono::steady_clock::time_point held_since{};
   };
 
   // TODO(boma): Replace with a map keyed by slot_base for concurrent slots.
@@ -677,16 +894,73 @@ class CommandProcessor {
   // report to guest memory.
   void OnZPDQueryResolved(ReportHandle report_handle, uint64_t raw_samples,
                           uint32_t scale_area);
+  void OnZPDQueryCountsResolved(ReportHandle report_handle,
+                                const ZPDQueryCounts& raw_counts,
+                                uint32_t scale_area);
+
+  // VIZ_QUERY lifecycle and conditional draw preparation.
+  void BeginVIZQuery(uint32_t id);
+  void EndVIZQuery(uint32_t id);
+  void RecordVIZQuerySegment(uint32_t id, uint64_t generation,
+                             uint64_t submission);
+  void OnVIZSurveyDraw(bool measured);
+  void OnVIZQueryResolved(uint32_t id, uint64_t generation, bool visible);
+  bool PrepareVIZDraw(uint32_t token);
+  void ResetVIZState() {
+    viz_queries_.fill({});
+    viz_draw_predicate_ = {};
+    viz_active_id_ = UINT32_MAX;
+    viz_active_generation_ = kInvalidVIZGeneration;
+    viz_pending_resolves_ = 0;
+  }
+  virtual void AwaitVIZQueryResolve(uint64_t submission) {}
+
+  // Held guest signal queue for non-blocking memexport fence/interrupt ordering.
+  void WriteGuestFence(uint8_t* destination, uint32_t physical_address,
+                       uint32_t value);
+  void DispatchGuestInterrupt(uint32_t cpu_mask);
+  void HoldOrPerformGuestSignal(const HeldGuestSignal& signal);
+  void PerformGuestSignal(const HeldGuestSignal& signal);
+  void PerformCompletedHeldSignals();
+  void SubmitHeldSignals();
+  void AwaitHeldSignalsWriting(uint32_t physical_address);
+  void AwaitHeldSignalsAndMemexport();
+  void PerformHeldSignals(size_t await_count);
+  bool has_held_guest_signals() const { return !held_guest_signals_.empty(); }
+  virtual uint64_t TakeMemexportSignalSubmission() { return 0; }
+  virtual void EndSubmissionForHeldSignals(uint64_t submission) {}
+  virtual void AwaitSubmissionForHeldSignals(uint64_t submission) {}
 
   // Writes guest report with begin_value read from guest memory.
   // Orphan END path only when no controller snapshot is available.
   void WriteZPDReport(uint32_t begin_record, uint32_t end_record,
                       uint32_t begin_value, uint32_t delta_value,
                       bool write_begin_record);
+  void WriteZPDReportCounts(uint32_t begin_record, uint32_t end_record,
+                            const ZPDQueryCounts& begin_counts,
+                            const ZPDQueryCounts& delta_counts,
+                            bool write_begin_record);
 
-  // Called from PrepareForWait so strict mode can retire before guest loops
-  // again. Gives up after kStrictZPDRetireMaxStalls.
+  // Called when strict mode needs to retire a pending report (read-watch hit,
+  // watch arm fallback, or continuous >=2 ms idle fallback). Gives up after
+  // kStrictZPDRetireMaxStalls.
   void PumpPendingRetire();
+  // Retires only when the guest CPU read-watch fired or could not be armed
+  // (used at active primary-buffer / submission boundaries to avoid stalling
+  // the GPU prematurely while queries are unread).
+  void PumpPendingRetireIfDemanded();
+  // Non-blocking poll + on-demand strict retire during idle waits.
+  void PollStrictZpdPendingRetireOnWait(bool always_poll_viz, bool allow_rearm,
+                                        bool force_poll_completion = true);
+  void ResetStrictZpdIdleTimer() { zpd_strict_watch_.ResetIdleTimer(); }
+  static void ZpdStrictReadCallbackThunk(void* context_ptr,
+                                         uint32_t physical_address_start,
+                                         uint32_t length);
+  bool EnsureStrictZpdReadWatchRegistered();
+  void ArmStrictZpdPendingRetire(ReportHandle report_handle,
+                                 uint32_t report_record_base);
+  void ClearStrictZpdPendingRetire();
+  void ShutdownStrictZpdReadWatch();
 
   // Divides a segment's host count by the scale area it ran under.
   static uint32_t NormalizeSampleCount(uint64_t samples, uint32_t scale_area);
@@ -704,13 +978,12 @@ class CommandProcessor {
     zpd_next_report_handle_ = 1;
     zpd_slot_sequences_.clear();
     zpd_slot_values_.clear();
+    zpd_slot_counts_.clear();
     logical_zpd_reports_.clear();
     fast_zpd_report_cached_values_.clear();
     fake_zpd_sample_count_ = 0;
     querybatch_zpd_sample_count_ = UINT32_MAX;
-    zpd_pending_retire_handle_ = kInvalidReportHandle;
-    zpd_pending_retire_stalls_ = 0;
-    zpd_pending_retire_start_ms_ = 0;
+    ClearStrictZpdPendingRetire();
     zpd_force_fake_fallback_ = false;
   }
 
@@ -758,8 +1031,18 @@ class CommandProcessor {
   ReportHandle zpd_next_report_handle_ = 1;
   std::unordered_map<uint32_t, uint64_t> zpd_slot_sequences_;
   std::unordered_map<uint32_t, uint32_t> zpd_slot_values_;
+  std::unordered_map<uint32_t, ZPDQueryCounts> zpd_slot_counts_;
   std::unordered_map<ReportHandle, ZPDReport> logical_zpd_reports_;
   ActiveZPDSegment zpd_active_segment_{};
+
+  std::array<VIZQuery, kVIZQueryCount> viz_queries_{};
+  VIZDrawPredicate viz_draw_predicate_{};
+  uint32_t viz_active_id_ = UINT32_MAX;
+  uint64_t viz_active_generation_ = kInvalidVIZGeneration;
+  uint32_t viz_pending_resolves_ = 0;
+
+  std::deque<HeldGuestSignal> held_guest_signals_;
+  uint64_t held_guest_signals_submission_ = 0;
 
   // Cached delta per END.
   // Fast mode uses this for speculative writeback and orphaned END replay.
@@ -777,6 +1060,9 @@ class CommandProcessor {
   uint32_t zpd_pending_retire_stalls_ = 0;
   // Uptime in ms when zpd_pending_retire_handle_ was first set.
   uint64_t zpd_pending_retire_start_ms_ = 0;
+  bool zpd_pumping_pending_retire_ = false;
+  void* zpd_read_watch_callback_handle_ = nullptr;
+  ZpdStrictReadWatchState zpd_strict_watch_;
 
   // Set by the backend when resolution scale changes.
   uint32_t zpd_draw_resolution_scale_x_ = 1;
@@ -810,6 +1096,8 @@ class CommandProcessor {
 
   std::atomic<bool> worker_running_;
   kernel::object_ref<kernel::XHostThread> worker_thread_;
+  // Set by the worker once SetupContext has returned.
+  std::unique_ptr<xe::threading::Event> worker_ready_event_;
 
   // Cross-thread call queue: producers push under the mutex; the worker's hot
   // loop polls only the atomic flag.
@@ -821,6 +1109,9 @@ class CommandProcessor {
   std::vector<uint32_t> me_bin_;
 
   uint32_t counter_ = 0;
+
+  // XenDroid: the packets so far that a title could wait for the GPU with.
+  uint64_t guest_sync_count_ = 0;
 
   uint32_t primary_buffer_ptr_ = 0;
   uint32_t primary_buffer_size_ = 0;
@@ -845,6 +1136,12 @@ class CommandProcessor {
   std::atomic<bool> paused_{false};
   std::atomic<uint32_t> resume_count_{0};
   std::unique_ptr<xe::threading::Event> pause_resume_event_;
+  std::mutex pause_checkpoint_mutex_;
+  std::condition_variable pause_checkpoint_cv_;
+  bool worker_parked_ = false;
+  uint32_t parked_resume_count_ = 0;
+  bool ShouldYieldForMarkPauseSlow();
+  xendroid::MarkPauseYieldGate mark_pause_yield_gate_;
 
   // By default (such as for tools), post-processing is disabled.
   // "Desired" is for the external thread managing the post-processing effect.
@@ -860,6 +1157,104 @@ class CommandProcessor {
 
   // For host frame rate limiting at IssueSwap
   uint64_t last_swap_time_ = 0;
+
+  // The vblank probe. A game on the 60 Hz guest vsync that misses its second
+  // vblank swaps on the third: its frames are 33 or 50 ms, never 36. The wait
+  // is an unmatched WAIT_REG_MEM that the vblank ISR releases right before the
+  // swap; the probe learns its address (the longest wait before most swaps of
+  // a VblankProbe::kWindow window) so the guest vblank pull can release a late
+  // frame at once with frame generation on. Logged when the address changes.
+  static uint64_t VblankProbeNowNs();
+  void VblankProbeWait(uint32_t address, bool is_memory, uint64_t begin_ns,
+                       uint32_t wait_info, uint32_t ref, uint32_t mask,
+                       uint32_t begin_value, uint32_t end_raw_value,
+                       uint32_t begin_counter, bool pulled);
+  // The guest vblank pull (ZeroFG). Halo 3 showed the flip wait:
+  // a WAIT_REG_MEM on one memory flag until it reads 0 (function ==, ref 0),
+  // set to 1 before the wait and cleared by the guest's vblank ISR at the
+  // first vblank after the frame is ready and due on the guest's own flip
+  // schedule (which counts vblanks and catches up after a late frame). A
+  // frame past two vblanks since the previous swap is late for 30 fps:
+  // GraphicsSystem then fires the next vblank now and skips the one it
+  // replaces, so the guest's vblank count per second is unchanged and its
+  // schedule cannot speed up. True when this unmatched wait should get it.
+  bool VblankPullDue(uint32_t address, bool is_memory) const;
+  // Set by the host command processor: the pull is permitted for this
+  // session, including when ZeroFG is first enabled in game. It acts only
+  // while GuestPacingLive().
+  bool guest_vblank_pull_enabled_ = false;
+  // zerofg_fps_limit, as a minimum swap interval (0: off). With it, a pull is
+  // due at that interval instead of two vblanks (still moving a vblank, never
+  // adding one), and the swap waits for it.
+  uint64_t guest_fps_limit_ns_ = 0;
+  void ApplyGuestFpsLimitBeforeSwap();
+  // ZeroFG's live flag, set by the host command processor: the pull and the
+  // frame rate cap act only while a ZeroFG presenter is connected and has not
+  // failed open, so a fallback to the native path is native. Null: always.
+  const std::atomic<bool>* guest_pacing_live_ = nullptr;
+  bool GuestPacingLive() const {
+    return !guest_pacing_live_ ||
+           guest_pacing_live_->load(std::memory_order_acquire);
+  }
+  // The flip flag's address, learned by VblankProbe (a window where one
+  // address was the longest wait before most swaps). 0 until then.
+  uint32_t vblank_flip_address_ = 0;
+  void VblankProbeSwap();
+  struct VblankProbe {
+    static constexpr uint32_t kWindow = 300;
+    // Since the previous swap: the longest unmatched WAIT_REG_MEM.
+    uint64_t longest_wait_ns = 0;
+    uint64_t longest_release_ns = 0;
+    uint64_t longest_release_after_vblank_ns = 0;
+    uint32_t longest_address = 0;
+    bool longest_memory = false;
+    // The protocol of the longest wait: what it compared, against what, and
+    // the vblank counter when it began.
+    uint32_t longest_function = 0;
+    uint32_t longest_ref = 0;
+    uint32_t longest_mask = 0;
+    uint32_t longest_begin_value = 0;
+    uint32_t longest_end_raw_value = 0;
+    uint32_t longest_begin_counter = 0;
+    uint32_t protocol_samples = 0;  // logged per window
+    uint64_t previous_swap_ns = 0;
+    uint32_t previous_swap_counter = 0;
+    // The window.
+    uint32_t swaps = 0;
+    uint32_t waited = 0;              // a wait of 1 ms or more before the swap
+    uint32_t released_by_vblank = 0;  // ... released within 2 ms of a vblank
+    std::array<uint32_t, 5> vblanks_between = {};
+    std::array<uint64_t, 5> wait_us_by_vblanks = {};
+    std::array<uint64_t, kWindow> interval_us = {};
+    std::array<uint64_t, kWindow> wait_us = {};
+    std::array<uint64_t, kWindow> release_after_vblank_us = {};
+    std::array<uint64_t, kWindow> swap_after_release_us = {};
+    uint32_t release_samples = 0;
+    // The address that was most often the longest wait (majority vote).
+    uint32_t address = 0;
+    bool address_memory = false;
+    uint32_t address_votes = 0;
+    // The guest vblank pull: waits that asked for a pulled vblank, and
+    // those released within 3 ms of asking.
+    uint32_t pulls = 0;
+    uint32_t pull_released = 0;
+  };
+  VblankProbe vblank_probe_;
+  std::atomic<uint64_t> vblank_probe_last_vblank_ns_{0};
+
+  SharedPageWatchRefcount shared_page_watch_refcount_;
+  pm4_ib::Pm4IndirectBufferCache pm4_ib_cache_;
+  void* pm4_ib_watch_callback_handle_ = nullptr;
+  bool pm4_ib_cache_was_enabled_ = false;
+
+  // Cached vulkan_late_swap_present lookup and debug.xendroid.late_swap
+  // override (-1 = unset, 0 = false, 1 = true) so ThrottlePresentation() never
+  // does per-frame ConfigVars map lookups, std::string allocations, or
+  // __system_property_get syscalls.
+  void PollLateSwapProperty();
+  const bool* late_swap_cvar_ptr_ = nullptr;
+  bool late_swap_cvar_resolved_ = false;
+  std::atomic<int32_t> late_swap_prop_override_{-1};
 
  private:
   reg::DC_LUT_30_COLOR gamma_ramp_256_entry_table_[256] = {};

@@ -16,6 +16,7 @@
 #include "xenia/base/math.h"
 #include "xenia/base/string_util.h"
 #include "xenia/kernel/kernel_state.h"
+#include "xenia/kernel/systemlink.h"
 #include "xenia/kernel/xam/xam_private.h"
 
 namespace xe {
@@ -66,6 +67,29 @@ void XamModule::RegisterExportTable(xe::cpu::ExportResolver* export_resolver) {
 }
 
 XamModule::~XamModule() {}
+
+void XamModule::StartXNet(bool wsa, std::span<const uint8_t> params) {
+  std::lock_guard lock(xnet_mutex_);
+  if (!xnet_starts_ && !wsa_starts_) {
+    xnet_startup_params_ = NormalizeStartupParams(params);
+  }
+  ++(wsa ? wsa_starts_ : xnet_starts_);
+}
+
+void XamModule::CleanupXNet(bool wsa) {
+  std::lock_guard lock(xnet_mutex_);
+  auto& starts = wsa ? wsa_starts_ : xnet_starts_;
+  if (starts) {
+    --starts;
+  }
+}
+
+StartupParams XamModule::xnet_startup_params() {
+  std::lock_guard lock(xnet_mutex_);
+  return xnet_startup_params_;
+}
+
+void XamModule::ShutdownSystemLink() { systemlink::Shutdown(); }
 
 }  // namespace xam
 }  // namespace kernel

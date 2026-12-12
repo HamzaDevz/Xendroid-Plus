@@ -46,6 +46,7 @@ def engineLicensesDir = layout.buildDirectory.dir('generated/engineLicenseAssets
 def syncEngineLicenses = tasks.register('syncEngineLicenses', Sync) {
     into engineLicensesDir
     into('engine-licenses') {
+        from('../emulator-core/src/main/cpp/zerofg/LICENSE') { rename { 'zerofg-Apache-2.0.txt' } }
         from('../emulator-core/src/main/cpp/third_party/winfg/LICENSE') { rename { 'winfg-MIT.txt' } }
         from('../emulator-core/src/main/cpp/third_party/winfg/THIRD-PARTY.md') { rename { 'winfg-third-party.txt' } }
         from('../emulator-core/src/main/cpp/third_party/winfg/NOTICE_FIDELITYFX_OPTICALFLOW.md') { rename { 'fidelityfx-notice.txt' } }
@@ -130,7 +131,15 @@ android {
     }
 
     packaging {
-        // libe.so from :emulator-core is stored uncompressed (matches core).
+        // Must stay true (extractNativeLibs="true", compressed in APK and extracted to
+        // applicationInfo.nativeLibraryDir at install time): libadrenotools
+        // (adrenotools/driver.h) creates a linker namespace over nativeLibraryDir to
+        // dlopen libhook_impl.so / libmain_hook.so / libkgsl_priority_hook.so for custom
+        // Vulkan drivers (Turnip/PanVK/Xclipse). 16 KB Android 15+ page-size compliance
+        // is preserved because :emulator-core links all .so files with
+        // -Wl,-z,max-page-size=16384 (NDK 29) and extracted files mmap from offset 0.
+        // Switching to useLegacyPackaging = false (uncompressed 16 KB ZIP-aligned APK
+        // mmap) would break custom drivers until hookLibDir resolves base.apk!/lib/arm64-v8a.
         jniLibs.useLegacyPackaging = true
         resources {
             excludes += '/META-INF/{AL2.0,LGPL2.1}'

@@ -89,6 +89,22 @@ dword_result_t XexGetModuleSection_entry(lpvoid_t hmodule, lpstring_t name,
 }
 DECLARE_XBOXKRNL_EXPORT1(XexGetModuleSection, kModules, kImplemented);
 
+// Returns the image base of the module containing pc (callers pass it to
+// RtlImageDirectoryEntryToData to find .pdata) and stores its loader entry. A
+// pc in no module returns 0 and leaves ldr_data_ptr alone. The kernel also
+// finds its own modules, which have no guest image here.
+dword_result_t XexPcToFileHeader_entry(dword_t pc, lpdword_t ldr_data_ptr) {
+  auto module = kernel_state()->GetUserModuleForAddress(pc);
+  if (!module) {
+    return 0;
+  }
+  if (ldr_data_ptr) {
+    *ldr_data_ptr = module->hmodule_ptr();
+  }
+  return module->xex_module()->base_address();
+}
+DECLARE_XBOXKRNL_EXPORT1(XexPcToFileHeader, kModules, kImplemented);
+
 dword_result_t xeXexLoadImage(
     lpstring_t module_name, dword_t module_flags, dword_t min_version,
     lpdword_t hmodule_ptr,
@@ -116,7 +132,21 @@ dword_result_t xeXexLoadImage(
     // Not found; attempt to load as a user module.
     auto user_module = load_callback();
     if (user_module) {
-      kernel_state()->ApplyTitleUpdate(user_module);
+      // A patch that fails part way leaves the module unusable so it's loaded
+      // again and runs without the update.
+      if (XFAILED(kernel_state()->ApplyTitleUpdate(user_module))) {
+        XELOGE("Failed to apply title update, loading {} without it",
+               module_name.value());
+        kernel_state()->UnloadUserModule(user_module, false);
+        // Its image is freed with its last reference, which has to go before
+        // the reload maps the image at the same address.
+        user_module = nullptr;
+        user_module = load_callback();
+        if (!user_module) {
+          *hmodule_ptr = 0;
+          return X_STATUS_NO_SUCH_FILE;
+        }
+      }
       kernel_state()->FinishLoadingUserModule(user_module);
       // Give up object ownership, this reference will be released by the last
       // XexUnloadImage call
@@ -309,6 +339,25 @@ dword_result_t XexLoadImageHeaders_entry(pointer_t<X_ANSI_STRING> path,
 
   } else {
     result_status = X_STATUS_BUFFER_TOO_SMALL;
+  }
+
+  // The security info's offset becomes its guest address in the buffer, which
+  // is how titles (e.g. Assassin's Creed, Forza Horizon) reach it when cache:
+  // is mounted.
+  if (result_status == X_STATUS_SUCCESS) {
+    const uint32_t security_offset = header->security_offset;
+    const uint32_t remaining =
+        security_offset < header_size ? header_size - security_offset : 0;
+    const uint8_t* data = reinterpret_cast<uint8_t*>(header.host_address());
+    const uint32_t security_size =
+        remaining >= 4 ? xe::load_and_swap<uint32_t>(data + security_offset)
+                       : 0;
+    // At least everything before the page descriptors.
+    if (security_size < 0x184 || security_size > remaining) {
+      result_status = X_STATUS_INVALID_IMAGE_FORMAT;
+    } else {
+      header->security_offset = header.guest_address() + security_offset;
+    }
   }
 
   vfs_file->Destroy();

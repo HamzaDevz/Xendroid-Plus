@@ -39,14 +39,27 @@ class InGameMenuStateTest {
         assertTrue(advancedActions.all { it in placed })
         inGamePageActions.forEach { (page, actions) -> actions.forEach { assertNotNull("$it on $page", groupOf(page, it)) } }
         assertTrue(inGamePageActions.getValue(InGamePage.GRAPHICS).containsAll(listOf(InGameAction.DISPLAY_MODE, InGameAction.ANTIALIASING,
-            InGameAction.SHARPNESS, InGameAction.WINFG, InGameAction.DRIVER_INFO)))
+            InGameAction.SHARPNESS, InGameAction.WINFG, InGameAction.SECONDARY_DASHBOARD, InGameAction.DRIVER_INFO)))
+        assertEquals(RowKind.TOGGLE, InGameAction.SECONDARY_DASHBOARD.kind)
         assertTrue(inGamePageActions.getValue(InGamePage.SYSTEM).containsAll(listOf(InGameAction.FPS_LIMIT, InGameAction.SUSTAINED_PERFORMANCE)))
         assertTrue(inGamePageActions.getValue(InGamePage.HUD).containsAll(listOf(InGameAction.PERFORMANCE_HUD, InGameAction.HUD_LAYOUT,
             InGameAction.HUD_METRICS, InGameAction.HUD_OPACITY, InGameAction.HUD_COLORS)))
         assertTrue(inGamePageActions.getValue(InGamePage.CONTROLS).containsAll(listOf(InGameAction.CONTROL_STYLE,
-            InGameAction.EDIT_TOUCH_LAYOUT, InGameAction.PHONE_CONTROLLERS, InGameAction.GYRO_CAMERA)))
-        assertTrue(inGamePageActions.getValue(InGamePage.SESSION).containsAll(listOf(InGameAction.PAUSE_ON_OPEN, InGameAction.AUTO_SAVE,
-            InGameAction.UNDO_SESSION, InGameAction.MAKE_GLOBAL, InGameAction.SHARE_LOGS, InGameAction.QUIT)))
+            InGameAction.EDIT_TOUCH_LAYOUT, InGameAction.KEY_MAPPING, InGameAction.PHONE_CONTROLLERS, InGameAction.GYRO_CAMERA)))
+        assertTrue(inGamePageActions.getValue(InGamePage.SESSION).containsAll(listOf(InGameAction.SAVE_STATES,
+            InGameAction.PAUSE_ON_OPEN, InGameAction.AUTO_SAVE, InGameAction.UNDO_SESSION,
+            InGameAction.MAKE_GLOBAL, InGameAction.SHARE_LOGS, InGameAction.QUIT)))
+    }
+
+    @Test fun saveStatesLivesAtTopOfSessionInBothModesWithoutChangingPages() {
+        assertEquals(5, InGamePage.entries.size)
+        assertEquals(RowKind.BUTTON, InGameAction.SAVE_STATES.kind)
+        assertFalse(InGameAction.SAVE_STATES in developerActions)
+        assertFalse(InGameAction.SAVE_STATES in advancedActions)
+        for (developer in listOf(true, false)) {
+            val sessionActions = InGameMenuState(developer = developer).show(pause = true).actions(InGamePage.SESSION)
+            assertEquals(InGameAction.SAVE_STATES, sessionActions.first())
+        }
     }
 
     @Test fun moreOptionsOpenInPlaceAndPerCategory() {
@@ -86,10 +99,24 @@ class InGameMenuStateTest {
         assertEquals(7, graphicsOpen.advancedCount())
         assertTrue(graphicsOpen.actions().none { it in developerActions })
         assertTrue(InGameAction.STRETCH in graphicsOpen.actions())
+        assertTrue(InGameAction.KEY_MAPPING in player.actions(InGamePage.CONTROLS))
         assertTrue(InGameAction.PHONE_CONTROLLERS in player.actions(InGamePage.CONTROLS))
         // Performance's advanced options are all developer ones: no "More options" there in Player.
         assertTrue(InGameAction.MORE_OPTIONS !in player.actions(InGamePage.SYSTEM))
         assertTrue(InGameAction.MORE_OPTIONS in InGameMenuState().actions(InGamePage.SYSTEM))
+    }
+
+    @Test fun captureFrameOnlyShowsInTheDiagnosticBuild() {
+        val normal = InGameMenuState().show(pause = true).actions(InGamePage.SESSION)
+        assertTrue(InGameAction.CAPTURE_FRAME !in normal)
+        assertTrue(InGameAction.SCREENSHOT in normal)
+        // In both interface modes, beside the screenshot.
+        for (developer in listOf(true, false)) {
+            val diagnostic = InGameMenuState(developer = developer, frameTrace = true).show(pause = true)
+                .actions(InGamePage.SESSION)
+            assertEquals(diagnostic.indexOf(InGameAction.SCREENSHOT) + 1, diagnostic.indexOf(InGameAction.CAPTURE_FRAME))
+            assertEquals(normal.size + 1, diagnostic.size)
+        }
     }
 
     /** Round 2: a row of chips (the HUD's metrics) has a cursor of its own for ←→. */
@@ -119,8 +146,97 @@ class InGameMenuStateTest {
         val menu = InGameMenuState().show(pause = true).changePage(-1).on(InGameAction.QUIT).askToQuit()
         assertEquals(InGameAction.QUIT, menu.cancelQuit().action)
         assertEquals(InGamePage.SESSION, menu.changePage(1).page)
+        assertEquals(InGamePage.SESSION, menu.goToPage(InGamePage.HUD).page)
         assertEquals(1, menu.move(1).selected)
         assertTrue(menu.hide().show(pause = false).open)
         assertFalse(menu.hide().show(pause = false).confirmingQuit)
+    }
+
+    @Test fun largeNegativeDeltasWrapSafelyWithoutOutOfBounds() {
+        val menu = InGameMenuState().show(pause = true)
+        val wrappedPage = menu.changePage(-12)
+        assertEquals(InGamePage.entries[Math.floorMod(-12, InGamePage.entries.size)], wrappedPage.page)
+        val wrappedRow = wrappedPage.move(-50)
+        assertEquals(Math.floorMod(-50, wrappedPage.count), wrappedRow.selected)
+        assertNotNull(wrappedRow.action)
+    }
+
+    @Test fun goToPageBlocksDuringModalSubViewsAndResetsChipOtherwise() {
+        val onHud = InGameMenuState().show(pause = true).goToPage(InGamePage.HUD).on(InGameAction.HUD_METRICS).moveChip(3, 8)
+        assertEquals(3, onHud.chip)
+        val switched = onHud.goToPage(InGamePage.CONTROLS)
+        assertEquals(InGamePage.CONTROLS, switched.page)
+        assertEquals(0, switched.chip)
+
+        val logs = switched.showLogs(2)
+        assertEquals(InGamePage.CONTROLS, logs.goToPage(InGamePage.GRAPHICS).page)
+        assertEquals(InGamePage.CONTROLS, logs.changePage(1).page)
+    }
+
+    @Test fun selectionClampsWhenActionListShrinks() {
+        val devSystem = InGameMenuState(developer = true).show(pause = true).goToPage(InGamePage.SYSTEM)
+        val atEnd = devSystem.select(devSystem.count - 1)
+        val shrunk = atEnd.copy(developer = false)
+        assertTrue(shrunk.selected in 0 until shrunk.actions().size)
+        assertNotNull(shrunk.action)
+
+        val traceSession = InGameMenuState(frameTrace = true).show(pause = true).goToPage(InGamePage.SESSION)
+        val atSessionEnd = traceSession.select(traceSession.count - 1)
+        val withoutTrace = atSessionEnd.copy(frameTrace = false)
+        assertTrue(withoutTrace.selected in 0 until withoutTrace.actions().size)
+        assertNotNull(withoutTrace.action)
+    }
+
+    @Test fun negativeLogCountIsClampedAndNavigable() {
+        val logs = InGameMenuState().show(pause = true).showLogs(-5)
+        assertEquals(0, logs.logCount)
+        assertEquals(2, logs.count)
+        assertEquals(0, logs.selected)
+        assertEquals(1, logs.move(-1).selected)
+        assertEquals(0, logs.move(-1).move(1).selected)
+    }
+
+    @Test fun negativeLogCountViaCopyKeepsSelectedAlignedWithCount() {
+        val logs = InGameMenuState().show(pause = true).copy(logPicker = true, logCount = -3, logSelection = 1)
+        assertEquals(2, logs.count)
+        assertEquals(1, logs.selected)
+        assertEquals(0, logs.move(1).selected)
+        assertEquals(1, logs.move(1).move(-1).selected)
+    }
+
+    @Test fun formatMenuDriverStatDedupsAndTruncatesWithEllipsis() {
+        assertEquals("System Adreno 825", formatMenuDriverStat("System", "Adreno 825", "sys"))
+        assertEquals("turnip Mesa 25.0", formatMenuDriverStat("turnip", "turnip Mesa 25.0", "turnip"))
+        assertEquals("Turnip Adreno", formatMenuDriverStat("", "  ", "  Turnip Adreno  "))
+
+        val formatted = formatMenuDriverStat(
+            "turnip",
+            "Mesa driver Mesa 27.0.0-devel (git-0123456)",
+            "turnip",
+            maxChars = 36,
+        )
+        assertTrue(formatted.endsWith("…"))
+        assertTrue(formatted.length <= 36)
+        assertFalse(formatted.endsWith("(…"))
+    }
+
+    @Test fun hudPreviewDoesNotNestHorizontalScrollAroundHudBar() {
+        val root = java.nio.file.Paths.get("src/main/java").let {
+            if (java.nio.file.Files.isDirectory(it)) it else java.nio.file.Paths.get("app/src/main/java")
+        }
+        val menuSrc = root.resolve("xendroid/compose/ui/ingame/InGameMenu.kt").toFile().readText()
+        val hudPreviewStart = menuSrc.indexOf("private fun HudPreviewBox")
+        assertTrue(hudPreviewStart >= 0)
+        val hudPreviewEnd = menuSrc.indexOf("\n@Composable", hudPreviewStart + 1).let { if (it > 0) it else menuSrc.length }
+        val hudPreviewBody = menuSrc.substring(hudPreviewStart, hudPreviewEnd)
+        assertFalse("HudPreviewBox must not wrap HudBar in another horizontalScroll", hudPreviewBody.contains(".horizontalScroll("))
+
+        val overlaySrc = root.resolve("xendroid/compose/FpsOverlay.kt").toFile().readText()
+        val hudBarStart = overlaySrc.indexOf("internal fun HudBar(")
+        assertTrue(hudBarStart >= 0)
+        val hudBarBody = overlaySrc.substring(hudBarStart, overlaySrc.indexOf("\n@Composable", hudBarStart + 1).let { if (it > 0) it else overlaySrc.length })
+        val fadeIdx = hudBarBody.indexOf(".horizontalScrollFade(barScroll)")
+        val scrollIdx = hudBarBody.indexOf(".horizontalScroll(barScroll)")
+        assertTrue(fadeIdx >= 0 && scrollIdx > fadeIdx)
     }
 }
