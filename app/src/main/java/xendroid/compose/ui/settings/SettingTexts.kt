@@ -14,8 +14,14 @@ import xendroid.compose.settings.SettingsCategory
  * description), the category names and the save/apply note. The engine's own settings, shown
  * only in Developer mode, keep their English names, like the cvars they are.
  */
-private val TITLES: Map<String, Int> = mapOf(
+internal val TITLES: Map<String, Int> = mapOf(
+    "Vulkan|zerofg_mode" to R.string.st_t_vulkan_zerofg_mode,
+    "Vulkan|zerofg_multiplier" to R.string.st_t_vulkan_zerofg_multiplier,
+    "Storage|auto_disc_swap" to R.string.st_t_storage_auto_disc_swap,
+    "Storage|content_loose_dirs" to R.string.st_t_storage_content_loose_dirs,
+    "Storage|content_root_secondary" to R.string.st_t_storage_content_root_secondary,
     "GPU|framerate_limit" to R.string.set_framerate_limit,
+    "GPU|smart_30fps_lock" to R.string.set_smart_30fps_lock,
     "GPU|guest_display_refresh_cap" to R.string.set_refresh_cap,
     "GPU|draw_resolution_scale_x" to R.string.set_scale_x,
     "GPU|draw_resolution_scale_y" to R.string.set_scale_y,
@@ -91,7 +97,22 @@ private val TITLES: Map<String, Int> = mapOf(
     "Kernel|allow_incompatible_title_update" to R.string.st_t_kernel_allow_incompatible_title_update,
     "Kernel|network_enabled" to R.string.st_t_kernel_network_enabled,
     "Network|systemlink" to R.string.st_t_network_systemlink,
+    "Network|systemlink_mode" to R.string.st_t_network_systemlink_mode,
+    "Network|systemlink_upnp" to R.string.st_t_network_systemlink_upnp,
+    "Network|systemlink_port_offset" to R.string.st_t_network_systemlink_port_offset,
+    "Network|systemlink_signaling_url" to R.string.st_t_network_systemlink_signaling_url,
+    "Network|systemlink_stun_server" to R.string.st_t_network_systemlink_stun_server,
     "Network|systemlink_peers" to R.string.st_t_network_systemlink_peers,
+    "Network|systemlink_relay" to R.string.st_t_network_systemlink_relay,
+    "Network|systemlink_room" to R.string.st_t_network_systemlink_room,
+    "Live|network_mode" to R.string.st_t_live_network_mode,
+    "Live|api_address" to R.string.st_t_live_api_address,
+    "Live|api_list" to R.string.st_t_live_api_list,
+    "Live|upnp" to R.string.st_t_live_upnp,
+    "Live|log_mask_ips" to R.string.st_t_live_log_mask_ips,
+    "Live|bind_interface" to R.string.st_t_live_bind_interface,
+    "Live|xstorage_backend" to R.string.st_t_live_xstorage_backend,
+    "Live|xstorage_user_data_backend" to R.string.st_t_live_xstorage_user_data_backend,
     "Content|license_mask" to R.string.st_t_content_license_mask,
     "Console|video_standard" to R.string.st_t_console_video_standard,
     "Console|use_50Hz_mode" to R.string.st_t_console_use_50hz_mode,
@@ -101,9 +122,11 @@ private val TITLES: Map<String, Int> = mapOf(
     "Logging|log_sessions_keep" to R.string.st_t_logging_log_sessions_keep,
     "Storage|iso_stream_pread" to R.string.st_t_storage_iso_stream_pread,
     "HID|jit_frame_start" to R.string.st_t_hid_jit_frame_start,
+    "HID|input_press_latch" to R.string.st_t_hid_input_press_latch,
     "Vulkan|vulkan_xclipse_bc_transcode" to R.string.st_t_vulkan_vulkan_xclipse_bc_transcode,
     "Vulkan|vulkan_msaa_4x_as_2x2" to R.string.st_t_vulkan_vulkan_msaa_4x_as_2x2,
     "Vulkan|vulkan_adreno_bcenabler" to R.string.st_t_vulkan_vulkan_adreno_bcenabler,
+    "Vulkan|vulkan_mali_direct_icd" to R.string.st_t_vulkan_vulkan_mali_direct_icd,
     "Vulkan|vulkan_memexport_batch" to R.string.st_t_vulkan_vulkan_memexport_batch,
     "GPU|spirv_forward_jump_segments" to R.string.st_t_gpu_spirv_forward_jump_segments,
     "GPU|spirv_nonfinite_safe_fmul" to R.string.st_t_gpu_spirv_nonfinite_safe_fmul,
@@ -111,6 +134,7 @@ private val TITLES: Map<String, Int> = mapOf(
     "GPU|vulkan_shader_register_ssa" to R.string.st_t_gpu_vulkan_shader_register_ssa,
     "Vulkan|vulkan_shader_object" to R.string.st_t_vulkan_vulkan_shader_object,
     "Vulkan|vulkan_graphics_pipeline_library" to R.string.st_t_vulkan_vulkan_graphics_pipeline_library,
+    "GPU|vulkan_pipeline_binary" to R.string.st_t_gpu_vulkan_pipeline_binary,
     "GPU|vulkan_fable2_float24_depth" to R.string.st_t_gpu_vulkan_fable2_float24_depth,
     "Vulkan|vulkan_tight_render_area" to R.string.st_t_vulkan_vulkan_tight_render_area,
     "CPU|a64_call_aware_volatile_gprs" to R.string.st_t_cpu_a64_call_aware_volatile_gprs,
@@ -124,10 +148,17 @@ private val TITLES: Map<String, Int> = mapOf(
     "GPU|vulkan_auto_vrs_thermal" to R.string.st_t_gpu_vulkan_auto_vrs_thermal,
     "CPU|adpf_cpu_performance_hint" to R.string.st_t_cpu_adpf_cpu_performance_hint,
     "CPU|jit_warmup_jprof" to R.string.st_t_cpu_jit_warmup_jprof,
+    "CPU|spin_park_mode" to R.string.st_t_cpu_spin_park_mode,
 )
 
-private val DESCRIPTIONS: Map<String, Int> = mapOf(
+internal val DESCRIPTIONS: Map<String, Int> = mapOf(
+    "Vulkan|zerofg_mode" to R.string.st_d_vulkan_zerofg_mode,
+    "Vulkan|zerofg_multiplier" to R.string.st_d_vulkan_zerofg_multiplier,
+    "Storage|auto_disc_swap" to R.string.st_d_storage_auto_disc_swap,
+    "Storage|content_loose_dirs" to R.string.st_d_storage_content_loose_dirs,
+    "Storage|content_root_secondary" to R.string.st_d_storage_content_root_secondary,
     "GPU|framerate_limit" to R.string.set_framerate_limit_desc,
+    "GPU|smart_30fps_lock" to R.string.set_smart_30fps_lock_desc,
     "GPU|guest_display_refresh_cap" to R.string.set_refresh_cap_desc,
     "GPU|draw_resolution_scale_x" to R.string.set_scale_x_desc,
     "GPU|draw_resolution_scale_y" to R.string.set_scale_y_desc,
@@ -202,7 +233,22 @@ private val DESCRIPTIONS: Map<String, Int> = mapOf(
     "Kernel|allow_incompatible_title_update" to R.string.st_d_kernel_allow_incompatible_title_update,
     "Kernel|network_enabled" to R.string.st_d_kernel_network_enabled,
     "Network|systemlink" to R.string.st_d_network_systemlink,
+    "Network|systemlink_mode" to R.string.st_d_network_systemlink_mode,
+    "Network|systemlink_upnp" to R.string.st_d_network_systemlink_upnp,
+    "Network|systemlink_port_offset" to R.string.st_d_network_systemlink_port_offset,
+    "Network|systemlink_signaling_url" to R.string.st_d_network_systemlink_signaling_url,
+    "Network|systemlink_stun_server" to R.string.st_d_network_systemlink_stun_server,
     "Network|systemlink_peers" to R.string.st_d_network_systemlink_peers,
+    "Network|systemlink_relay" to R.string.st_d_network_systemlink_relay,
+    "Network|systemlink_room" to R.string.st_d_network_systemlink_room,
+    "Live|network_mode" to R.string.st_d_live_network_mode,
+    "Live|api_address" to R.string.st_d_live_api_address,
+    "Live|api_list" to R.string.st_d_live_api_list,
+    "Live|upnp" to R.string.st_d_live_upnp,
+    "Live|log_mask_ips" to R.string.st_d_live_log_mask_ips,
+    "Live|bind_interface" to R.string.st_d_live_bind_interface,
+    "Live|xstorage_backend" to R.string.st_d_live_xstorage_backend,
+    "Live|xstorage_user_data_backend" to R.string.st_d_live_xstorage_user_data_backend,
     "Content|license_mask" to R.string.st_d_content_license_mask,
     "Console|video_standard" to R.string.st_d_console_video_standard,
     "Console|use_50Hz_mode" to R.string.st_d_console_use_50hz_mode,
@@ -212,9 +258,11 @@ private val DESCRIPTIONS: Map<String, Int> = mapOf(
     "Logging|log_sessions_keep" to R.string.st_d_logging_log_sessions_keep,
     "Storage|iso_stream_pread" to R.string.st_d_storage_iso_stream_pread,
     "HID|jit_frame_start" to R.string.st_d_hid_jit_frame_start,
+    "HID|input_press_latch" to R.string.st_d_hid_input_press_latch,
     "Vulkan|vulkan_xclipse_bc_transcode" to R.string.st_d_vulkan_vulkan_xclipse_bc_transcode,
     "Vulkan|vulkan_msaa_4x_as_2x2" to R.string.st_d_vulkan_vulkan_msaa_4x_as_2x2,
     "Vulkan|vulkan_adreno_bcenabler" to R.string.st_d_vulkan_vulkan_adreno_bcenabler,
+    "Vulkan|vulkan_mali_direct_icd" to R.string.st_d_vulkan_vulkan_mali_direct_icd,
     "Vulkan|vulkan_memexport_batch" to R.string.st_d_vulkan_vulkan_memexport_batch,
     "GPU|spirv_forward_jump_segments" to R.string.st_d_gpu_spirv_forward_jump_segments,
     "GPU|spirv_nonfinite_safe_fmul" to R.string.st_d_gpu_spirv_nonfinite_safe_fmul,
@@ -222,6 +270,7 @@ private val DESCRIPTIONS: Map<String, Int> = mapOf(
     "GPU|vulkan_shader_register_ssa" to R.string.st_d_gpu_vulkan_shader_register_ssa,
     "Vulkan|vulkan_shader_object" to R.string.st_d_vulkan_vulkan_shader_object,
     "Vulkan|vulkan_graphics_pipeline_library" to R.string.st_d_vulkan_vulkan_graphics_pipeline_library,
+    "GPU|vulkan_pipeline_binary" to R.string.st_d_gpu_vulkan_pipeline_binary,
     "GPU|vulkan_fable2_float24_depth" to R.string.st_d_gpu_vulkan_fable2_float24_depth,
     "Vulkan|vulkan_tight_render_area" to R.string.st_d_vulkan_vulkan_tight_render_area,
     "CPU|a64_call_aware_volatile_gprs" to R.string.st_d_cpu_a64_call_aware_volatile_gprs,
@@ -235,6 +284,7 @@ private val DESCRIPTIONS: Map<String, Int> = mapOf(
     "GPU|vulkan_auto_vrs_thermal" to R.string.st_d_gpu_vulkan_auto_vrs_thermal,
     "CPU|adpf_cpu_performance_hint" to R.string.st_d_cpu_adpf_cpu_performance_hint,
     "CPU|jit_warmup_jprof" to R.string.st_d_cpu_jit_warmup_jprof,
+    "CPU|spin_park_mode" to R.string.st_d_cpu_spin_park_mode,
 )
 
 private val CATEGORIES: Map<String, Int> = mapOf(
@@ -258,6 +308,38 @@ fun categoryTitle(category: SettingsCategory): String = CATEGORIES[category.titl
 
 /** String resource for a translated ListChoice option shared by [optionLabel] and [optionText]. */
 internal fun listOptionStringRes(key: String, value: String): Int? = when (key) {
+    "CPU|spin_park_mode" -> when (value) {
+        "0" -> R.string.xd_set_off
+        "3" -> R.string.xd_set_on
+        else -> null
+    }
+    "Vulkan|zerofg_mode" -> when (value) {
+        "off" -> R.string.xd_set_off
+        "reallyzero" -> R.string.xd_set_on
+        else -> null
+    }
+    "HID|jit_frame_start" -> when (value) {
+        "0" -> R.string.xd_set_off
+        "1" -> R.string.st_o_jit_always
+        "2" -> R.string.st_o_jit_auto
+        else -> null
+    }
+    "Content|license_mask" -> when (value) {
+        "0" -> R.string.xd_set_off
+        "1" -> R.string.st_o_license_first
+        "-1" -> R.string.st_o_license_all
+        else -> null
+    }
+    "Network|systemlink_mode" -> when (value) {
+        "auto" -> R.string.st_o_auto
+        "p2p" -> R.string.st_o_p2p_norelay
+        "relay" -> R.string.st_o_custom_relay
+        else -> null
+    }
+    "Live|network_mode" -> when (value) {
+        "0" -> R.string.st_o_offline
+        else -> null
+    }
     "GPU|gpu_texture_lod_bias" -> when (value) {
         "0" -> R.string.xd_opt_lod_off
         "1" -> R.string.xd_opt_lod_1

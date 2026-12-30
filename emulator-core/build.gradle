@@ -1,5 +1,6 @@
 plugins {
     alias(libs.plugins.android.library)
+    alias(libs.plugins.kotlin.android)
 }
 
 // :emulator-core owns the native build (CMake -> libe.so + libhardware_ProcessorInfo.so)
@@ -58,6 +59,9 @@ android {
                 if (System.getenv('XENDROID_GPU_TRACE') == 'true') {
                     arguments '-DXENIA_ENABLE_GPU_TRACE=ON'
                 }
+                if (System.getenv('XENDROID_BUILD_TESTS') == 'true') {
+                    arguments '-DXENIA_BUILD_TESTS=ON'
+                }
                 if (System.getenv('USE_CCACHE') == 'true') {
                     arguments '-DCMAKE_C_COMPILER_LAUNCHER=ccache',
                               '-DCMAKE_CXX_COMPILER_LAUNCHER=ccache'
@@ -111,6 +115,9 @@ android {
         sourceCompatibility JavaVersion.VERSION_11
         targetCompatibility JavaVersion.VERSION_11
     }
+    kotlinOptions {
+        jvmTarget = '11'
+    }
 
     externalNativeBuild {
         cmake {
@@ -125,4 +132,5 @@ dependencies {
     // get these transitively.
     api libs.appcompat
     api libs.documentfile
+    implementation 'com.squareup.okhttp3:okhttp:4.12.0'
 }

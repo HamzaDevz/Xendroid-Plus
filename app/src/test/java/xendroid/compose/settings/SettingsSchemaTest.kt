@@ -7,6 +7,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import xendroid.compose.settings.Setting
+import xendroid.compose.settings.SettingCatalog
 import xendroid.compose.settings.SettingsSchema
 
 /** Schema-integrity checks (no emulator / JNI needed). */
@@ -25,22 +26,29 @@ class SettingsSchemaTest {
     // plus Wave 4 CPU|jit_warmup_jprof: 201,
     // plus ZeroFG MFG multiplier Vulkan|zerofg_multiplier: 202,
     // plus Wave 7 Onda 3D Storage|content_loose_dirs, Storage|content_root_secondary,
-    // and Storage|auto_disc_swap: 205.
-    @Test fun total_entry_count_is_205() {
-        assertEquals(205, all.size)
+    // and Storage|auto_disc_swap: 205,
+    // plus System Link online relay Network|systemlink_relay and Network|systemlink_room: 207,
+    // plus Xenolith v0.2-beta GPU|smart_30fps_lock: 208,
+    // plus v0.5.2 online/P2P Network (5) + Live (9) CVars: 222,
+    // plus v0.6.0 Onda 1 CVars (5): 227.
+    // Minus the D24S8 aliasing fallback and Live|xhttp, which no longer do anything: 225.
+    // Plus the battery saver CPU|spin_park_mode: 226.
+    // Plus GPU|vulkan_pipeline_binary and Vulkan|vulkan_mali_direct_icd: 228.
+    @Test fun total_entry_count_is_228() {
+        assertEquals(228, all.size)
         assertEquals(
-            205,
+            228,
             all.count { it is Setting.Bool } + all.count { it is Setting.IntRange } +
                 all.count { it is Setting.ListChoice } + all.count { it is Setting.Action } + all.count { it is Setting.Text },
         )
     }
 
     @Test fun counts_by_type_match_verified_inventory() {
-        assertEquals(143, all.count { it is Setting.Bool })        // 120 + 18 Plus Ultra + 3 Wave 2 + 1 Wave 4 + 1 Wave 7 Onda 3D bool cvars
-        assertEquals(20, all.count { it is Setting.IntRange })     // 14 + 6 new
-        assertEquals(35, all.count { it is Setting.ListChoice })   // 31 + HID|jit_frame_start + 2 Wave 1 list cvars + zerofg_multiplier
+        assertEquals(156, all.count { it is Setting.Bool })        // 156 - D24S8 fallback - xhttp
+        assertEquals(20, all.count { it is Setting.IntRange })     // 19 + Network|systemlink_port_offset
+        assertEquals(39, all.count { it is Setting.ListChoice })   // 36 + Network|systemlink_mode + Live|network_mode + CPU|spin_park_mode
         assertEquals(2, all.count { it is Setting.Action })
-        assertEquals(5, all.count { it is Setting.Text })          // launch_module, cl, systemlink_peers, content_loose_dirs, content_root_secondary
+        assertEquals(11, all.count { it is Setting.Text })          // 7 + systemlink_signaling_url, systemlink_stun_server, api_address, api_list
     }
 
     /** The cvars the redesign shows, with the section, type and default the core defines them with. */
@@ -153,9 +161,6 @@ class SettingsSchemaTest {
         ir("GPU|texture_cache_memory_limit_hard").let {
             assertEquals(512, it.min); assertEquals(4096, it.max); assertEquals(768, it.default)
         }
-        ir("General|time_scalar").let {
-            assertEquals(1, it.min); assertEquals(8, it.max)
-        }
         ir("Console|xmp_default_volume").let {
             assertEquals(0, it.min); assertEquals(100, it.max)
         }
@@ -164,11 +169,21 @@ class SettingsSchemaTest {
         }
     }
 
+    @Test fun time_scalar_offers_fractional_and_integer_multipliers() {
+        val s = SettingsSchema.byKey["General|time_scalar"] as Setting.ListChoice
+        assertEquals("1.0", s.default)
+        val values = s.options.map { it.value }.toSet()
+        listOf("0.5", "1.0", "1.5", "2.0", "8.0").forEach { expected ->
+            assertTrue("missing option $expected in General|time_scalar", expected in values)
+        }
+    }
+
     /** Lists of TOML doubles: the native side stores a value with exactly one '.' as a
      *  double, so every option must have one, or the cvar would be written as an int. */
     @Test fun double_lists_keep_one_dot_in_every_option() {
         listOf("HID|left_stick_deadzone_percentage", "HID|right_stick_deadzone_percentage",
-            "Display|postprocess_ffx_cas_additional_sharpness", "Display|postprocess_ffx_fsr_sharpness_reduction")
+            "Display|postprocess_ffx_cas_additional_sharpness", "Display|postprocess_ffx_fsr_sharpness_reduction",
+            "General|time_scalar")
             .map { SettingsSchema.byKey[it] as Setting.ListChoice }
             .forEach { s -> s.options.forEach { assertEquals("${s.key} ${it.value}", 1, it.value.count { c -> c == '.' }) } }
     }
@@ -232,6 +247,15 @@ class SettingsSchemaTest {
         assertNull(SettingsSchema.byKey["Kernel|kernel_delay0_backoff"])
     }
 
+    /** Off, or automatic (3): 1 does nothing without a quirk's list of functions and 2 only measures. */
+    @Test fun battery_saver_is_off_by_default_and_offers_only_the_automatic_mode() {
+        val saver = SettingsSchema.byKey["CPU|spin_park_mode"] as Setting.ListChoice
+        assertEquals("0", saver.default)
+        assertEquals(listOf("0", "3"), saver.options.map { it.value })
+        assertFalse(saver.key in SettingsSchema.playerKeys)
+        assertTrue(saver.desc.isNotBlank())
+    }
+
     @Test fun wave4_jprof_and_toml_only_contract() {
         val jprof = SettingsSchema.byKey["CPU|jit_warmup_jprof"] as? Setting.Bool
         assertNotNull("missing Wave 4 setting: CPU|jit_warmup_jprof", jprof)
@@ -270,6 +294,28 @@ class SettingsSchemaTest {
         assertTrue("Storage|auto_disc_swap title must be non-blank", autoSwap.title.isNotBlank())
         assertTrue("Storage|auto_disc_swap desc must be non-blank", autoSwap.desc.isNotBlank())
         assertFalse("Storage|auto_disc_swap must not be in playerKeys", autoSwap.key in SettingsSchema.playerKeys)
+    }
+
+    @Test fun v052_network_and_live_cvars_match_contract() {
+        assertEquals("auto", (SettingsSchema.byKey["Network|systemlink_mode"] as Setting.ListChoice).default)
+        assertEquals(true, (SettingsSchema.byKey["Network|systemlink_upnp"] as Setting.Bool).default)
+        (SettingsSchema.byKey["Network|systemlink_port_offset"] as Setting.IntRange).let {
+            assertEquals(0, it.default); assertEquals(0, it.min); assertEquals(2000, it.max)
+        }
+        assertEquals("", (SettingsSchema.byKey["Network|systemlink_signaling_url"] as Setting.Text).default)
+        assertEquals("stun.l.google.com:19302", (SettingsSchema.byKey["Network|systemlink_stun_server"] as Setting.Text).default)
+
+        assertEquals("0", (SettingsSchema.byKey["Live|network_mode"] as Setting.ListChoice).default)
+        assertEquals("https://xenia-netplay-2a0298c0e3f4.herokuapp.com/", (SettingsSchema.byKey["Live|api_address"] as Setting.Text).default)
+        assertEquals("https://xenia-netplay-2a0298c0e3f4.herokuapp.com/,", (SettingsSchema.byKey["Live|api_list"] as Setting.Text).default)
+        assertEquals(false, (SettingsSchema.byKey["Live|upnp"] as Setting.Bool).default)
+        // XHttpStartup always succeeds, like the console: a config.toml that still has the key is ignored.
+        assertNull(SettingsSchema.byKey["Live|xhttp"])
+        assertFalse("Live|xhttp" in SettingCatalog.placedKeys)
+        assertEquals(true, (SettingsSchema.byKey["Live|log_mask_ips"] as Setting.Bool).default)
+        assertEquals(false, (SettingsSchema.byKey["Live|bind_interface"] as Setting.Bool).default)
+        assertEquals(true, (SettingsSchema.byKey["Live|xstorage_backend"] as Setting.Bool).default)
+        assertEquals(false, (SettingsSchema.byKey["Live|xstorage_user_data_backend"] as Setting.Bool).default)
     }
 
     /** vulkan_texture_cache reads -1 (no override) and 0..5 (off, 1x..16x). */

@@ -1,7 +1,6 @@
 package xendroid.compose.ui.design
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -22,6 +21,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -30,7 +30,17 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Outline
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.SpanStyle
@@ -38,6 +48,8 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
@@ -54,14 +66,20 @@ fun XdCard(
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val c = Xd.colors
-    val shape = RoundedCornerShape(XdRadius.lg)
+    val shape = xdRound(XdRadius.lg)
     Column(
         modifier
+            // Metro: a white box with a drop shadow on its panel.
+            .then(if (XdSkin.x360) Modifier.shadow(3.dp, RectangleShape) else Modifier)
             .clip(shape)
             .background(c.s1)
-            .border(1.dp, c.line, shape)
-            .padding(horizontal = if (tight) 12.dp else 16.dp, vertical = if (tight) 10.dp else 14.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+            .then(if (XdSkin.x360) Modifier else Modifier.outlineBorder(1.dp, c.line, shape))
+            .padding(horizontal = if (tight || XdSkin.x360) 12.dp else 16.dp, vertical = when {
+                XdSkin.x360 -> 8.dp
+                tight -> 10.dp
+                else -> 14.dp
+            }),
+        verticalArrangement = Arrangement.spacedBy(if (XdSkin.x360) 6.dp else 10.dp),
     ) {
         if (title != null) XdCardHeader(title, icon, trailing)
         content()
@@ -93,7 +111,7 @@ fun XdGroupHeader(title: String, count: Int? = null, modifier: Modifier = Modifi
 /** Uppercase accent label above a title. */
 @Composable
 fun XdEyebrow(text: String, modifier: Modifier = Modifier, color: Color? = null) {
-    Text(text.uppercase(), style = XdText.eyebrow, color = color ?: Xd.colors.acc, modifier = modifier)
+    Text(text.uppercase(), style = XdText.eyebrow, color = color ?: Xd.colors.accText, modifier = modifier)
 }
 
 /** Label/value pairs, values right-aligned. */
@@ -127,18 +145,26 @@ fun XdListRow(
     onClick: (() -> Unit)? = null,
     divider: Boolean = true,
     actionsBelow: Boolean = false,
+    /** What makes the row itself operable, where [onClick] sits ([xdToggleRow]). */
+    rowModifier: Modifier = Modifier,
     actions: (@Composable RowScope.() -> Unit)? = null,
 ) {
     val c = Xd.colors
-    val shape = RoundedCornerShape(12.dp)
+    val shape = xdRound(12.dp)
     Column(modifier) {
         Row(
             Modifier
                 .fillMaxWidth()
-                .then(if (c.controller) Modifier.padding(bottom = 6.dp).clip(shape).background(c.s1) else Modifier)
+                .then(if (c.controller) Modifier.padding(bottom = if (XdSkin.x360) 4.dp else 6.dp)
+                    .then(if (XdSkin.x360) Modifier.shadow(2.dp, RectangleShape) else Modifier).clip(shape).background(c.s1) else Modifier)
                 .then(if (onClick != null) Modifier.focusRing(shape).clickable(role = Role.Button, onClick = onClick) else Modifier)
+                .then(rowModifier)
                 .heightIn(min = rowMinHeight())
-                .padding(horizontal = if (c.controller) 12.dp else 4.dp, vertical = if (c.controller) 10.dp else 11.dp),
+                .padding(horizontal = if (c.controller) 12.dp else 4.dp, vertical = when {
+                    XdSkin.x360 -> 5.dp
+                    c.controller -> 10.dp
+                    else -> 11.dp
+                }),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
@@ -164,11 +190,33 @@ fun XdListRow(
     }
 }
 
+/**
+ * Makes a whole row the switch it shows (the switch itself takes no onCheckedChange): a bigger target, and one
+ * TalkBack node that says what is being turned on.
+ */
+fun Modifier.xdToggleRow(checked: Boolean, onCheckedChange: (Boolean) -> Unit, enabled: Boolean = true): Modifier =
+    heightIn(min = 48.dp).focusRing(xdRound(12.dp))
+        .toggleable(value = checked, enabled = enabled, role = Role.Switch, onValueChange = onCheckedChange)
+
+/** An [XdListRow] that is a switch. */
+@Composable
+fun XdSwitchRow(
+    title: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    subtitle: String? = null,
+    divider: Boolean = true,
+) {
+    XdListRow(title, subtitle = subtitle, divider = divider, rowModifier = Modifier.xdToggleRow(checked, onCheckedChange)) {
+        XdSwitch(checked, null)
+    }
+}
+
 /** A rounded square holding an icon (the lead of a list row). */
 @Composable
 fun XdLeadIcon(icon: ImageVector, tint: Color? = null, size: Dp = 34.dp) {
     val c = Xd.colors
-    Box(Modifier.size(size).clip(RoundedCornerShape(10.dp)).background(c.s2), contentAlignment = Alignment.Center) {
+    Box(Modifier.size(size).clip(xdRound(10.dp)).background(c.s2), contentAlignment = Alignment.Center) {
         Icon(icon, null, Modifier.size(size * 0.55f), tint = tint ?: c.fg2)
     }
 }
@@ -179,13 +227,13 @@ enum class NoteTone { INFO, WARN, ERROR, OK, MUTED }
 @Composable
 fun XdNote(text: String, modifier: Modifier = Modifier, tone: NoteTone = NoteTone.MUTED, icon: ImageVector? = null) {
     val c = Xd.colors
-    val color = when (tone) {
-        NoteTone.WARN -> c.warn
-        NoteTone.ERROR -> c.errText
-        NoteTone.OK -> c.ok
-        NoteTone.INFO -> c.fg2
-        NoteTone.MUTED -> c.fg3
+    val state = when (tone) {
+        NoteTone.WARN -> c.warnTone
+        NoteTone.ERROR -> c.errorTone
+        NoteTone.OK -> c.okTone
+        NoteTone.INFO, NoteTone.MUTED -> null
     }
+    val color = state?.word ?: if (tone == NoteTone.INFO) c.fg2 else c.fg3
     val glyph = icon ?: when (tone) {
         NoteTone.WARN -> XdIcons.warn
         NoteTone.ERROR -> XdIcons.alert
@@ -193,7 +241,7 @@ fun XdNote(text: String, modifier: Modifier = Modifier, tone: NoteTone = NoteTon
         NoteTone.INFO -> XdIcons.info
         NoteTone.MUTED -> null
     }
-    Row(modifier, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    Row(if (state != null) modifier.statePlate(c, state) else modifier, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         if (glyph != null) Icon(glyph, null, Modifier.padding(top = 1.dp).size(15.dp), tint = color)
         Text(text, style = XdText.note, color = color)
     }
@@ -204,16 +252,18 @@ enum class BadgeTone { NEUTRAL, OK, WARN, ERROR, ACCENT, NEW }
 @Composable
 fun XdBadge(text: String, modifier: Modifier = Modifier, tone: BadgeTone = BadgeTone.NEUTRAL, icon: ImageVector? = null) {
     val c = Xd.colors
-    val (bg, fg) = when (tone) {
-        BadgeTone.NEUTRAL -> c.s3 to c.fg2
-        BadgeTone.OK -> c.playable.copy(alpha = 0.16f) to c.playable
-        BadgeTone.WARN -> c.ingame.copy(alpha = 0.16f) to c.ingame
-        BadgeTone.ERROR -> c.nothing.copy(alpha = 0.18f) to c.errText
-        BadgeTone.ACCENT -> c.acc.copy(alpha = 0.18f) to c.acc
-        BadgeTone.NEW -> c.exposed.copy(alpha = 0.17f) to c.exposed
+    val state = when (tone) {
+        BadgeTone.NEUTRAL -> null
+        BadgeTone.OK -> c.okTone
+        BadgeTone.WARN -> c.warnTone
+        BadgeTone.ERROR -> c.errorTone
+        BadgeTone.ACCENT -> c.accTone
+        BadgeTone.NEW -> c.newTone
     }
+    val bg = state?.ground ?: c.s3
+    val fg = state?.ink ?: c.fg2
     Row(
-        modifier.clip(RoundedCornerShape(if (tone == BadgeTone.NEW) 5.dp else 7.dp)).background(bg)
+        modifier.clip(xdRound(if (tone == BadgeTone.NEW) 5.dp else 7.dp)).background(bg)
             .padding(horizontal = if (tone == BadgeTone.NEW) 6.dp else 8.dp, vertical = 3.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp),
     ) {
@@ -230,13 +280,13 @@ fun XdBadge(text: String, modifier: Modifier = Modifier, tone: BadgeTone = Badge
 @Composable
 fun XdStatusPill(text: String, tone: CompatTone, modifier: Modifier = Modifier) {
     val c = Xd.colors
-    val color = c.status(tone)
+    val state = c.statusTone(tone)
     Row(
-        modifier.clip(RoundedCornerShape(50)).background(color.copy(alpha = 0.15f)).padding(start = 8.dp, end = 9.dp, top = 3.dp, bottom = 3.dp),
+        modifier.clip(xdPill()).background(state.ground).padding(start = 8.dp, end = 9.dp, top = 3.dp, bottom = 3.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Box(Modifier.size(7.dp).clip(CircleShape).background(color))
-        Text(text, style = XdText.small.copy(fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold), color = color, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Box(Modifier.size(7.dp).clip(CircleShape).background(c.status(tone)))
+        Text(text, style = XdText.small.copy(fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold), color = state.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 
@@ -249,9 +299,10 @@ fun XdDot(tone: CompatTone, size: Dp = 7.dp) {
 @Composable
 fun XdBar(progress: Float, modifier: Modifier = Modifier, warn: Boolean = false, height: Dp = 6.dp) {
     val c = Xd.colors
-    Box(modifier.fillMaxWidth().height(height).clip(RoundedCornerShape(50)).background(c.s3)) {
+    // On the grey pane the track is dark, and the yellow stays yellow: [XdColors.warn] is near white there.
+    Box(modifier.fillMaxWidth().height(height).clip(RoundedCornerShape(50)).background(if (c.plates) c.sheet else c.s3)) {
         Box(Modifier.fillMaxWidth(progress.coerceIn(0f, 1f)).fillMaxHeight().clip(RoundedCornerShape(50))
-            .background(if (warn) c.warn else c.acc))
+            .background(if (!warn) c.acc else if (c.plates) c.ingame else c.warn))
     }
 }
 
@@ -269,7 +320,7 @@ fun XdEmpty(text: String, modifier: Modifier = Modifier, action: (@Composable ()
 @Composable
 fun XdKpi(value: String, unit: String, caption: String, modifier: Modifier = Modifier) {
     val c = Xd.colors
-    Column(modifier.clip(RoundedCornerShape(12.dp)).background(c.s2).padding(horizontal = 12.dp, vertical = 10.dp)) {
+    Column(modifier.clip(xdRound(12.dp)).background(c.s2).padding(horizontal = 12.dp, vertical = 10.dp)) {
         Text(buildAnnotatedString {
             append(value)
             withStyle(SpanStyle(fontSize = 13.sp, color = c.fg2, fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold)) { append(" $unit") }
@@ -286,7 +337,7 @@ fun XdIdRow(ids: List<String>, modifier: Modifier = Modifier) {
     SelectionContainer(modifier) {
         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             for (id in ids) Text(id, style = XdText.mono, color = c.fg2,
-                modifier = Modifier.clip(RoundedCornerShape(7.dp)).background(Color.White.copy(alpha = 0.07f)).padding(horizontal = 8.dp, vertical = 6.dp))
+                modifier = Modifier.clip(xdRound(7.dp)).background(Color.White.copy(alpha = 0.07f)).padding(horizontal = 8.dp, vertical = 6.dp))
         }
     }
 }
@@ -317,10 +368,10 @@ fun XdToml(text: String, modifier: Modifier = Modifier) {
         }
     }
     val c = Xd.colors
-    val shape = RoundedCornerShape(XdRadius.md)
+    val shape = xdRound(XdRadius.md)
     SelectionContainer(modifier) {
         Text(styled, style = XdText.mono.copy(fontSize = 12.5.sp, lineHeight = 20.sp), color = c.codeFg,
-            modifier = Modifier.fillMaxWidth().clip(shape).background(c.codeBg).border(1.dp, c.line, shape)
+            modifier = Modifier.fillMaxWidth().clip(shape).background(c.codeBg).outlineBorder(1.dp, c.line, shape)
                 .padding(horizontal = 16.dp, vertical = 14.dp))
     }
 }
@@ -353,3 +404,43 @@ fun XdTwoColumns(
 
 /** Width limit for running text, as the prototype's 66–70ch. */
 fun Modifier.readable(): Modifier = this.widthIn(max = 620.dp)
+
+/**
+ * Draws an inner border along [shape] directly on the canvas without Compose Foundation's
+ * generic-outline offscreen bitmap cache, avoiding RecordingCanvas bitmap size crashes on tall cards.
+ */
+internal fun Modifier.outlineBorder(width: Dp, color: Color, shape: Shape): Modifier =
+    outlineBorder(width, SolidColor(color), shape)
+
+internal fun Modifier.outlineBorder(width: Dp, brush: Brush, shape: Shape): Modifier =
+    drawWithCache {
+        val strokePx = width.toPx().coerceAtLeast(1f)
+        val outline = shape.createOutline(size, layoutDirection, this)
+        val genericOrRoundedPath = when (outline) {
+            is Outline.Generic -> outline.path
+            is Outline.Rounded -> Path().apply { addRoundRect(outline.roundRect) }
+            is Outline.Rectangle -> null
+        }
+        onDrawWithContent {
+            drawContent()
+            when (outline) {
+                is Outline.Rectangle -> {
+                    drawRect(
+                        brush = brush,
+                        topLeft = Offset(strokePx / 2f, strokePx / 2f),
+                        size = Size(
+                            (size.width - strokePx).coerceAtLeast(0f),
+                            (size.height - strokePx).coerceAtLeast(0f),
+                        ),
+                        style = Stroke(strokePx),
+                    )
+                }
+                is Outline.Rounded, is Outline.Generic -> {
+                    val path = genericOrRoundedPath ?: return@onDrawWithContent
+                    clipPath(path) {
+                        drawPath(path, brush, style = Stroke(strokePx * 2f))
+                    }
+                }
+            }
+        }
+    }

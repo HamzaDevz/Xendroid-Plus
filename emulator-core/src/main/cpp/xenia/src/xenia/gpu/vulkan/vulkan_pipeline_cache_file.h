@@ -302,6 +302,10 @@ class Store {
   bool Save(const uint8_t* data, size_t size, std::string& description) {
     std::error_code ec;
     description.clear();
+    if (size > max_bytes_) {
+      description = "blob exceeds max_bytes limit; skipped";
+      return false;
+    }
     if (main_foreign_) {
       const std::filesystem::path archive = ArchivePath(main_path_, main_identity_);
       std::filesystem::rename(main_path_, archive, ec);
@@ -327,6 +331,7 @@ class Store {
   }
 
   const std::filesystem::path& main_path() const { return main_path_; }
+  uint64_t max_bytes() const { return max_bytes_; }
 
  private:
   std::filesystem::path main_path_;

@@ -36,6 +36,7 @@ object SettingsSchema {
             // accepts -1 (auto), but a 0..5 slider is the intended UX.
             i("Vulkan", "vulkan_pipeline_creation_threads", "Pipeline creation threads", 4, 0, 5),
             Action("Vulkan", "vulkan_lib_path", "Custom Vulkan driver", "", desc("vulkan_lib_path")),
+            b("Vulkan", "vulkan_mali_direct_icd", "Direct Mesa driver (Mali, experimental)", false),
             b("Vulkan", "adrenotools_force_max_clocks", "Force max GPU clocks (adrenotools)", false),
             // Redesign: the core's own cvars the app now shows (vulkan_instance.cc, the Vulkan backend).
             i("Vulkan", "adrenotools_turbo_reassert_seconds", "Request max GPU clocks again every (s)", 5, 0, 30),
@@ -64,8 +65,10 @@ object SettingsSchema {
             b("Vulkan", "vulkan_tight_render_area", "Tight TBDR render area from dirty/scissor bounds", true),
             b("Vulkan", "vulkan_shader_object", "Shader objects (VK_EXT_shader_object)", false),
             b("Vulkan", "vulkan_graphics_pipeline_library", "Graphics pipeline library (VK_EXT_GPL)", true),
+            b("GPU", "vulkan_pipeline_binary", "Per-pipeline cache (VK_KHR_pipeline_binary)", false),
             l("Vulkan", "vulkan_android_present_divisor", "Swapchain size divisor", "0",
                 "0" to "Auto", "1" to "Native panel", "2" to "Half (÷2)", "3" to "Third (÷3)"),
+            b("Vulkan", "vulkan_force_api_1_1", "Force Vulkan 1.1 compatibility profile", false),
         )),
 
         SettingsCategory("Video", listOf(
@@ -138,7 +141,24 @@ object SettingsSchema {
 
         SettingsCategory("Network", listOf(
             b("Network", "systemlink", "System link (LAN)", false),
+            l("Network", "systemlink_mode", "System link transport mode", "auto",
+                "auto" to "Auto", "lan" to "LAN / Hotspot", "p2p" to "P2P (No Relay)", "relay" to "Custom Relay"),
+            b("Network", "systemlink_upnp", "UPnP port mapping (System Link)", true),
+            i("Network", "systemlink_port_offset", "Port offset (same-NAT)", 0, 0, 2000),
+            t("Network", "systemlink_signaling_url", "P2P signaling server URL", "", "https://xendroid-p2p-signaling.example.workers.dev"),
+            t("Network", "systemlink_stun_server", "STUN server (P2P NAT probe)", "stun.l.google.com:19302", "stun.l.google.com:19302"),
             t("Network", "systemlink_peers", "Other consoles (VPN)", "", "100.64.0.2, 10.147.17.5"),
+            t("Network", "systemlink_relay", "Relay server", "", "relay.example.com:30740"),
+            t("Network", "systemlink_room", "Room code", "", "HALO3"),
+            l("Live", "network_mode", "Online network mode", "0",
+                "0" to "Offline", "1" to "System Link", "2" to "Xbox Live (Netplay)"),
+            t("Live", "api_address", "Xbox Live API server", "https://xenia-netplay-2a0298c0e3f4.herokuapp.com/", "https://xenia-netplay-2a0298c0e3f4.herokuapp.com/"),
+            t("Live", "api_list", "Saved API servers list", "https://xenia-netplay-2a0298c0e3f4.herokuapp.com/,", "https://xenia-netplay-2a0298c0e3f4.herokuapp.com/,"),
+            b("Live", "upnp", "UPnP port forwarding (Xbox Live)", false),
+            b("Live", "log_mask_ips", "Mask peer IPs in logs", true),
+            b("Live", "bind_interface", "Bind tunnel/VPN interface", false),
+            b("Live", "xstorage_backend", "XStorage backend content", true),
+            b("Live", "xstorage_user_data_backend", "XStorage backend user data", false),
         )),
 
         SettingsCategory("Controller", listOf(
@@ -156,6 +176,7 @@ object SettingsSchema {
                 "android" to "android", "nop" to "nop"),
             l("HID", "jit_frame_start", "Just-in-time frame start", "0",
                 "0" to "Off", "1" to "Always on", "2" to "Auto (-20 ms latency)"),
+            b("HID", "input_press_latch", "Latch brief button taps between polls", true),
         )),
 
         SettingsCategory("Memory", listOf(
@@ -212,6 +233,7 @@ object SettingsSchema {
             l("GPU", "framerate_limit", "Frame rate limit", "60",
                 "60" to "60 FPS", "15" to "15 FPS", "20" to "20 FPS", "30" to "30 FPS", "40" to "40 FPS", "45" to "45 FPS",
                 "90" to "90 FPS", "120" to "120 FPS", "0" to "Unlimited"),
+            b("GPU", "smart_30fps_lock", "Smart 30 FPS lock (no slowdown)", false),
             b("GPU", "guest_display_refresh_cap", "Cap guest display refresh (VSync)", true),
             // vulkan_texture_cache: -1 leaves each sampler as the game set it.
             l("GPU", "anisotropic_override", "Anisotropic filtering", "-1",
@@ -253,9 +275,11 @@ object SettingsSchema {
             // Upstream accuracy features that only a few titles need but cost shader performance
             // in every title. Off = pre-upstream behaviour.
             b("GPU", "texture_gradient_exp_bias", "Accuracy: per-axis gradient LOD bias", false),
-            b("GPU", "texture_integer_num_format", "Accuracy: integer num_format texture scaling", false),
+            b("GPU", "texture_integer_num_format", "Accuracy: integer num_format texture scaling", true),
             b("GPU", "accurate_resolve_number_formats", "Accuracy: resolve number formats and gamma", false),
-            b("GPU", "resolve_copy_dest_number_packing", "Accuracy: full-resolve destination packing", false),
+            b("GPU", "accurate_resolve_number_formats_auto", "Accuracy: lazy on-demand HDR resolve shaders", true),
+            b("GPU", "resolve_copy_dest_number_packing", "Accuracy: full-resolve destination packing", true),
+            b("GPU", "gpu_skip_type2_nop_runs", "Skip contiguous PM4 Type-2 NOP runs", true),
             b("GPU", "log_ringbuffer_kickoff_initiator_bts", "Log ringbuffer kickoff initiator BTs", false),
             i("GPU", "texture_cache_memory_limit_hard", "Texture cache hard limit (MB)", 768, 512, 4096),
             i("GPU", "gpu_stall_spin_iterations", "GPU stall spin iterations", 32, 0, 512),
@@ -315,6 +339,8 @@ object SettingsSchema {
             b("CPU", "log_safepoint_pc", "Record safepoint addresses (wedge diagnosis)", false),
             b("CPU", "adpf_cpu_performance_hint", "Guest CPU performance hint (ADPF)", true),
             b("CPU", "jit_warmup_jprof", "JIT warmup profile cache (.jprof)", true),
+            // a64_seq_memory: 1 parks only the functions a game's quirk lists and 2 only measures, so neither is offered.
+            l("CPU", "spin_park_mode", "Battery saver for CPU waits", "0", "0" to "Off", "3" to "On"),
         )),
 
         SettingsCategory("Logging", listOf(
@@ -337,7 +363,10 @@ object SettingsSchema {
         )),
 
         SettingsCategory("General", listOf(
-            i("General", "time_scalar", "Time scalar", 1, 1, 8),
+            l("General", "time_scalar", "Time scalar", "1.0",
+                "0.25" to "0.25x", "0.5" to "0.5x", "0.75" to "0.75x", "1.0" to "1.0x (normal)",
+                "1.25" to "1.25x", "1.5" to "1.5x", "1.75" to "1.75x", "2.0" to "2.0x",
+                "2.5" to "2.5x", "3.0" to "3.0x", "4.0" to "4.0x", "6.0" to "6.0x", "8.0" to "8.0x"),
             b("General", "allow_plugins", "Allow plugins", false),
             b("General", "apply_patches", "Apply patches", true),
             t("General", "launch_module", "Executable to launch", "", "default.xex"),
@@ -372,7 +401,7 @@ object SettingsSchema {
      * stored values of hidden settings are kept and still apply.
      */
     val playerKeys: List<String> = listOf(
-        "GPU|framerate_limit", "GPU|guest_display_refresh_cap",
+        "GPU|framerate_limit", "GPU|smart_30fps_lock", "GPU|guest_display_refresh_cap",
         "GPU|draw_resolution_scale_x", "GPU|draw_resolution_scale_y",
         "Display|postprocess_scaling_and_sharpening", "Display|postprocess_antialiasing", "Display|present_letterbox",
         "Display|postprocess_dither",

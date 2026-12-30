@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -32,6 +33,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -56,7 +58,11 @@ import xendroid.compose.R
 import xendroid.compose.data.GameButton
 import xendroid.compose.data.GameButtons
 import xendroid.compose.gamepad.AnalogTriggers
+import xendroid.compose.gamepad.ButtonGlyphStyle
+import xendroid.compose.gamepad.ButtonGlyphs
+import xendroid.compose.gamepad.SonyPadLayout
 import xendroid.compose.ui.design.Gamepads
+import xendroid.compose.ui.design.LocalButtonGlyphStyle
 import xendroid.compose.ui.design.LocalSwapConfirm
 import xendroid.compose.ui.design.LocalXdToast
 import xendroid.compose.ui.design.NoteTone
@@ -72,8 +78,11 @@ import xendroid.compose.ui.design.XdIcons
 import xendroid.compose.ui.design.XdNote
 import xendroid.compose.ui.design.XdSheet
 import xendroid.compose.ui.design.XdSingleScreen
+import xendroid.compose.ui.design.XdSkin
 import xendroid.compose.ui.design.XdText
 import xendroid.compose.ui.design.focusRing
+import xendroid.compose.ui.design.rememberLeaveTouchMode
+import xendroid.compose.ui.design.xdRound
 
 private val Warn = Color(0xFFE9A23B)
 
@@ -89,6 +98,7 @@ fun KeymapScreen(vm: KeymapViewModel, onBack: () -> Unit, inGame: Boolean = fals
     val swap by vm.swap.collectAsStateWithLifecycle()
     val toast = LocalXdToast.current
     val context = LocalContext.current
+    val glyphStyle = LocalButtonGlyphStyle.current
     var capturing by remember { mutableStateOf<KeymapRow?>(null) }
     var focused by remember { mutableStateOf<Int?>(null) }
     val unbound = stringResource(R.string.km_unbound)
@@ -102,7 +112,7 @@ fun KeymapScreen(vm: KeymapViewModel, onBack: () -> Unit, inGame: Boolean = fals
     }
     fun clear(index: Int) {
         vm.onClear(index)
-        toast.show(context.getString(R.string.xd_km_cleared, buttonName(context, GameButtons.ALL[index])))
+        toast.show(context.getString(R.string.xd_km_cleared, buttonName(context, GameButtons.ALL[index], glyphStyle)))
     }
 
     // 15o: say when a key was taken from another button, which got this one's old key.
@@ -114,7 +124,36 @@ fun KeymapScreen(vm: KeymapViewModel, onBack: () -> Unit, inGame: Boolean = fals
         }
     }
 
+    // Over a game nothing gives this screen the focus, which stays on the picture.
+    val first = remember { FocusRequester() }
+    val controller = Xd.controller
+    val leaveTouchMode = rememberLeaveTouchMode()
+    if (inGame && controller && state.rows.isNotEmpty()) LaunchedEffect(Unit) {
+        withFrameNanos { }
+        withFrameNanos { }
+        leaveTouchMode()
+        runCatching { first.requestFocus() }
+    }
+
     val swapConfirm = LocalSwapConfirm.current
+    // In the Xbox 360 Experience the pad is on the white left side and the keys on the grey right
+    // side, so the whole pad is seen without scrolling; elsewhere, the pad over (or beside) the list.
+    val split = XdSkin.x360
+    val drawn: @Composable (Modifier) -> Unit = { m ->
+        ControllerDrawing(
+            label = { buttonLabel(GameButtons.ALL[it]) },
+            binding = { index -> bindingText(rowOf(index)?.boundKey ?: 0) },
+            state = { index -> stateOf(state, index) },
+            onPick = { index -> rowOf(index)?.let { capturing = it } },
+            caption = { index ->
+                val key = rowOf(index)?.boundKey ?: 0
+                if (stateOf(state, index) == ButtonState.USUAL) null else if (key == 0) "—" else keyLabel(key).removePrefix("BUTTON_")
+            },
+            onFocus = { focused = it },
+            modifier = m,
+        )
+    }
+    val sideContent: @Composable ColumnScope.() -> Unit = { FittedPad { m -> drawn(m) } }
     XdSingleScreen(
         title = stringResource(R.string.lib_menu_keymap),
         area = XdArea.CONTROLS,
@@ -141,41 +180,42 @@ fun KeymapScreen(vm: KeymapViewModel, onBack: () -> Unit, inGame: Boolean = fals
             }
         },
         showNav = !inGame,
+        side = if (split) sideContent else null,
+        sideWeight = 0.46f,
+        sideTile = false,
+        sideFits = true,
     ) {
-        BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val extras: @Composable ColumnScope.() -> Unit = {
+            Text(stringResource(R.string.xd_km_hint), style = XdText.note, color = Xd.colors.fg3)
+            if (state.shared.isNotEmpty()) {
+                val names = GameButtons.ALL.filter { it.index in state.shared }.map { buttonLabel(it) }
+                XdNote(stringResource(R.string.km_shared_warning, names.joinToString(", ")), tone = NoteTone.WARN, icon = XdIcons.warn)
+            }
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                XdButton(stringResource(R.string.km_swap_face), ::swapFaces, size = XdButtonSize.SM, icon = XdIcons.refresh,
+                    kind = if (faceSwapped) XdButtonKind.PRIMARY else XdButtonKind.SECONDARY)
+                Text(stringResource(R.string.xd_km_swap_note), style = XdText.small, color = Xd.colors.fg3, modifier = Modifier.weight(1f))
+            }
+        }
+        val list: @Composable ColumnScope.() -> Unit = {
+            state.rows.forEachIndexed { i, row ->
+                KeyRow(row, stateOf(state, row.button.index), bindingText(row.boundKey),
+                    onPick = { capturing = row }, onClear = { clear(row.button.index) }, onFocus = { focused = row.button.index },
+                    focus = if (i == 0) Modifier.focusRequester(first) else Modifier)
+            }
+        }
+        if (split) Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Legend()
+            extras()
+            Column(Modifier.padding(top = 4.dp), verticalArrangement = Arrangement.spacedBy(6.dp), content = list)
+        } else BoxWithConstraints(Modifier.fillMaxWidth()) {
             val wide = maxWidth >= 720.dp
             val drawing: @Composable ColumnScope.() -> Unit = {
                 XdCard(Modifier.fillMaxWidth()) {
-                    ControllerDrawing(
-                        label = { buttonLabel(GameButtons.ALL[it]) },
-                        binding = { index -> bindingText(rowOf(index)?.boundKey ?: 0) },
-                        state = { index -> stateOf(state, index) },
-                        onPick = { index -> rowOf(index)?.let { capturing = it } },
-                        caption = { index ->
-                            val key = rowOf(index)?.boundKey ?: 0
-                            if (stateOf(state, index) == ButtonState.USUAL) null else if (key == 0) "—" else keyLabel(key).removePrefix("BUTTON_")
-                        },
-                        onFocus = { focused = it },
-                        modifier = Modifier.widthIn(max = 560.dp).padding(top = 4.dp, bottom = 14.dp),
-                    )
+                    drawn(Modifier.widthIn(max = 360.dp).padding(top = 4.dp, bottom = 14.dp))
                     Legend()
                 }
-                Text(stringResource(R.string.xd_km_hint), style = XdText.note, color = Xd.colors.fg3)
-                if (state.shared.isNotEmpty()) {
-                    val names = GameButtons.ALL.filter { it.index in state.shared }.map { buttonLabel(it) }
-                    XdNote(stringResource(R.string.km_shared_warning, names.joinToString(", ")), tone = NoteTone.WARN, icon = XdIcons.warn)
-                }
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    XdButton(stringResource(R.string.km_swap_face), ::swapFaces, size = XdButtonSize.SM, icon = XdIcons.refresh,
-                        kind = if (faceSwapped) XdButtonKind.PRIMARY else XdButtonKind.SECONDARY)
-                    Text(stringResource(R.string.xd_km_swap_note), style = XdText.small, color = Xd.colors.fg3, modifier = Modifier.weight(1f))
-                }
-            }
-            val list: @Composable ColumnScope.() -> Unit = {
-                state.rows.forEach { row ->
-                    KeyRow(row, stateOf(state, row.button.index), bindingText(row.boundKey),
-                        onPick = { capturing = row }, onClear = { clear(row.button.index) }, onFocus = { focused = row.button.index })
-                }
+                extras()
             }
             if (wide) Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                 Column(Modifier.weight(1.1f), verticalArrangement = Arrangement.spacedBy(10.dp), content = drawing)
@@ -232,9 +272,12 @@ private fun Legend() {
 }
 
 @Composable
-private fun KeyRow(row: KeymapRow, look: ButtonState, key: String, onPick: () -> Unit, onClear: () -> Unit, onFocus: () -> Unit) {
+private fun KeyRow(
+    row: KeymapRow, look: ButtonState, key: String, onPick: () -> Unit, onClear: () -> Unit, onFocus: () -> Unit,
+    focus: Modifier = Modifier,
+) {
     val c = Xd.colors
-    val shape = RoundedCornerShape(12.dp)
+    val shape = xdRound(12.dp)
     val tint = when (look) {
         ButtonState.CHANGED -> c.acc
         ButtonState.SHARED -> Warn
@@ -248,7 +291,7 @@ private fun KeyRow(row: KeymapRow, look: ButtonState, key: String, onPick: () ->
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(
-            Modifier.weight(1f).focusRing(shape).clip(shape).clickable(role = Role.Button, onClick = onPick)
+            Modifier.weight(1f).then(focus).focusRing(shape).clip(shape).clickable(role = Role.Button, onClick = onPick)
                 .onFocusChanged { if (it.isFocused) onFocus() }.padding(horizontal = 12.dp, vertical = 9.dp),
         ) {
             Text(buttonLabel(row.button), style = XdText.label, color = c.fg, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -272,6 +315,7 @@ private fun KeyCaptureSheet(label: String, current: String, onKey: (Int) -> Unit
     LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
     // One capture per sheet: a pad may send a trigger both as its L2/R2 key and as an axis.
     val taken = remember { booleanArrayOf(false) }
+    val down = remember { intArrayOf(0) }
     val currentOnKey by rememberUpdatedState(onKey)
     fun take(key: Int) {
         if (taken[0]) return
@@ -303,23 +347,25 @@ private fun KeyCaptureSheet(label: String, current: String, onKey: (Int) -> Unit
         Column(
             Modifier.fillMaxWidth().focusRequester(focus).focusable()
                 .onKeyEvent { ev ->
-                    if (ev.type != KeyEventType.KeyDown) return@onKeyEvent false
                     val native = ev.nativeKeyEvent
+                    // Taken as it is let go: the row behind this sheet would take the rest of the press for its own.
+                    if (ev.type == KeyEventType.KeyUp && down[0] == native.keyCode) take(SonyPadLayout.remapKeyEvent(native).keyCode)
+                    if (ev.type != KeyEventType.KeyDown) return@onKeyEvent true
                     // Back from the phone itself (not a controller's Select) leaves without binding.
                     if (native.keyCode == AndroidKeyEvent.KEYCODE_BACK && !Gamepads.isController(InputDevice.getDevice(native.deviceId))) {
                         onDismiss()
-                    } else if (native.repeatCount == 0) take(native.keyCode)
+                    } else if (native.repeatCount == 0 && down[0] == 0) down[0] = native.keyCode
                     true
                 }
                 .padding(vertical = 10.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Box(Modifier.size(64.dp).clip(CircleShape).background(c.acc.copy(alpha = 0.16f)), contentAlignment = Alignment.Center) {
-                Icon(XdIcons.gamepad, null, Modifier.size(30.dp), tint = c.acc)
+            Box(Modifier.size(64.dp).clip(CircleShape).background(Xd.colors.acc.copy(alpha = 0.16f)), contentAlignment = Alignment.Center) {
+                Icon(XdIcons.gamepad, null, Modifier.size(30.dp), tint = Xd.colors.acc)
             }
-            Text(stringResource(R.string.km_waiting), style = XdText.label, color = c.fg)
-            Text(stringResource(R.string.km_now, current), style = XdText.small, color = c.fg3)
+            Text(stringResource(R.string.km_waiting), style = XdText.label, color = Xd.colors.fg)
+            Text(stringResource(R.string.km_now, current), style = XdText.small, color = Xd.colors.fg3)
         }
     }
 }
@@ -328,7 +374,7 @@ private fun KeyCaptureSheet(label: String, current: String, onKey: (Int) -> Unit
 private fun triggerKeyOf(event: MotionEvent): Int? {
     if (event.source and InputDevice.SOURCE_JOYSTICK != InputDevice.SOURCE_JOYSTICK) return null
     val half = AnalogTriggers.BUTTON_THRESHOLD
-    val axes = AnalogTriggers.readPadAxes(event)
+    val axes = SonyPadLayout.readPadAxes(event)
     return when {
         axes.lt > half -> AndroidKeyEvent.KEYCODE_BUTTON_L2
         axes.rt > half -> AndroidKeyEvent.KEYCODE_BUTTON_R2
@@ -354,32 +400,41 @@ private val KEY_NAMES = mapOf(
 /** Human-readable name for a bound Android keycode. */
 internal fun keyLabel(code: Int): String = KEY_NAMES[code] ?: AndroidKeyEvent.keyCodeToString(code).removePrefix("KEYCODE_")
 
-/** U02: the button's shown name; letters, Back and Start stay as printed on the controller. */
+/** Replaces or appends the mapped bumper/trigger glyph tag (e.g. L1/ZL) for non-Xbox styles. */
+private fun applyGlyphTag(base: String, xboxTag: String, glyphStyle: ButtonGlyphStyle): String {
+    if (glyphStyle == ButtonGlyphStyle.XBOX || glyphStyle == ButtonGlyphStyle.AUTO) return base
+    val mapped = ButtonGlyphs.mapLabel(xboxTag, glyphStyle)
+    if (mapped == xboxTag) return base
+    val token = "($xboxTag)"
+    return if (token in base) base.replace(token, "($mapped)") else "$base ($mapped)"
+}
+
+/** U02: the button's shown name; face, shoulder, trigger, Back and Start follow [LocalButtonGlyphStyle]. */
 @Composable
-internal fun buttonLabel(button: GameButton): String = when (button.index) {
+internal fun buttonLabel(button: GameButton, glyphStyle: ButtonGlyphStyle = LocalButtonGlyphStyle.current): String = when (button.index) {
     0 -> stringResource(R.string.km_btn_dpad_left)
     1 -> stringResource(R.string.km_btn_dpad_up)
     2 -> stringResource(R.string.km_btn_dpad_right)
     3 -> stringResource(R.string.km_btn_dpad_down)
-    10 -> stringResource(R.string.km_btn_lb)
-    11 -> stringResource(R.string.km_btn_rb)
+    10 -> applyGlyphTag(stringResource(R.string.km_btn_lb), "LB", glyphStyle)
+    11 -> applyGlyphTag(stringResource(R.string.km_btn_rb), "RB", glyphStyle)
     12 -> stringResource(R.string.km_btn_l3)
     13 -> stringResource(R.string.km_btn_r3)
-    14 -> stringResource(R.string.km_btn_lt)
-    15 -> stringResource(R.string.km_btn_rt)
-    else -> button.label
+    14 -> applyGlyphTag(stringResource(R.string.km_btn_lt), "LT", glyphStyle)
+    15 -> applyGlyphTag(stringResource(R.string.km_btn_rt), "RT", glyphStyle)
+    else -> ButtonGlyphs.mapLabel(button.label, glyphStyle)
 }
 
-private fun buttonName(context: android.content.Context, button: GameButton): String = when (button.index) {
+private fun buttonName(context: android.content.Context, button: GameButton, glyphStyle: ButtonGlyphStyle): String = when (button.index) {
     0 -> context.getString(R.string.km_btn_dpad_left)
     1 -> context.getString(R.string.km_btn_dpad_up)
     2 -> context.getString(R.string.km_btn_dpad_right)
     3 -> context.getString(R.string.km_btn_dpad_down)
-    10 -> context.getString(R.string.km_btn_lb)
-    11 -> context.getString(R.string.km_btn_rb)
+    10 -> applyGlyphTag(context.getString(R.string.km_btn_lb), "LB", glyphStyle)
+    11 -> applyGlyphTag(context.getString(R.string.km_btn_rb), "RB", glyphStyle)
     12 -> context.getString(R.string.km_btn_l3)
     13 -> context.getString(R.string.km_btn_r3)
-    14 -> context.getString(R.string.km_btn_lt)
-    15 -> context.getString(R.string.km_btn_rt)
-    else -> button.label
+    14 -> applyGlyphTag(context.getString(R.string.km_btn_lt), "LT", glyphStyle)
+    15 -> applyGlyphTag(context.getString(R.string.km_btn_rt), "RT", glyphStyle)
+    else -> ButtonGlyphs.mapLabel(button.label, glyphStyle)
 }

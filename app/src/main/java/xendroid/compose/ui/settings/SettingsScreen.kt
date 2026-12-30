@@ -32,6 +32,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import xendroid.compose.R
 import xendroid.compose.settings.GameOverridesIndex
@@ -80,11 +81,20 @@ class SettingsLinks(
     val gameArt: (String) -> Any? = { null },
 )
 
-private object Ids {
-    const val SUMMARY = "resumo"
-    const val UI = "app:ui"
+/** Sections other screens open Settings at ("${xendroid.compose.ui.Routes.SETTINGS}/<id>"): the Xbox 360 dashboard's tiles. */
+object SettingsSectionIds {
+    const val MULTIPLAYER = "app:multiplayer"
+    const val INTERFACE = "app:ui"
     const val LANGUAGE = "app:lang"
     const val DATA = "app:data"
+}
+
+private object Ids {
+    const val SUMMARY = "resumo"
+    const val MULTIPLAYER = SettingsSectionIds.MULTIPLAYER
+    const val UI = SettingsSectionIds.INTERFACE
+    const val LANGUAGE = SettingsSectionIds.LANGUAGE
+    const val DATA = SettingsSectionIds.DATA
     const val UPDATES = "app:upd"
     const val COMMUNITY = "app:comm"
     const val DIAGNOSTICS = "app:diag"
@@ -140,7 +150,15 @@ fun SettingsScreen(vm: SettingsViewModel, onBack: () -> Unit, links: SettingsLin
     val panel = remember { SettingsPanelState(SettingLevelStore.read(context)) }
     var pinned by remember { mutableStateOf(PinnedSettings.read(context)) }
     val onPinned: (List<String>) -> Unit = { pinned = it; PinnedSettings.write(context, it) }
-    var section by rememberSaveable { mutableStateOf(initialSection ?: Ids.SUMMARY) }
+    var section by rememberSaveable {
+        mutableStateOf(
+            when (initialSection) {
+                "multiplayer" -> Ids.MULTIPLAYER
+                null -> Ids.SUMMARY
+                else -> initialSection
+            },
+        )
+    }
     var overridingOf by remember { mutableStateOf<Setting?>(null) }
     var tomlOpen by remember { mutableStateOf(false) }
 
@@ -156,10 +174,13 @@ fun SettingsScreen(vm: SettingsViewModel, onBack: () -> Unit, links: SettingsLin
         add(XdSection(Ids.SUMMARY, stringResource(R.string.xd_set_summary), XdIcons.home, group = groupGeneral) {
             // Round 2: the Summary searches every tab, the results by tab.
             XdSearchField(panel.query, { panel.query = it }, stringResource(R.string.xd_set_search_everywhere),
-                Modifier.fillMaxWidth().widthIn(max = 560.dp).padding(bottom = 4.dp))
+                Modifier.fillMaxWidth().widthIn(max = 560.dp).padding(bottom = 4.dp), keyboardOnFocus = !Xd.controller)
             if (panel.query.isBlank()) Summary(vm, editing, gameValues, links, onToml = { tomlOpen = true }, onSection = { section = it }, panelLevel = panel)
             else XdSettingsPanel(editing, panel, pinned, onPinned, onOpenDrivers = links.onDrivers, onShowOverriding = { overridingOf = it },
                 onJump = jump, header = false)
+        })
+        add(XdSection(Ids.MULTIPLAYER, stringResource(R.string.mp_title), XdIcons.wifi, group = groupGeneral) {
+            MultiplayerSection(editing)
         })
         for (g in SettingCatalog.groups) {
             val changed = SettingCatalog.settings(g).count { editing.changed(it) }
@@ -171,9 +192,17 @@ fun SettingsScreen(vm: SettingsViewModel, onBack: () -> Unit, links: SettingsLin
             lead = stringResource(R.string.xd_set_interface_lead)) {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 InputModeOption()
+                X360ExperienceOption()
+                X360SoundsOption()
+                X360StartupVideoOption()
+                X360SoundPackOption()
+                X360BackgroundOption()
+                X360AvatarOption()
+                X360BackupOption()
                 SettingLevelOption(panel.level) { panel.level = it }
                 MenuButtonsOption()
                 SessionAdviceOption()
+                HeatWarningOption()
                 UiScaleOptions()
             }
         })
@@ -190,6 +219,7 @@ fun SettingsScreen(vm: SettingsViewModel, onBack: () -> Unit, links: SettingsLin
                     }
                 }
                 XdDataBundleCard(beforeImport = vm::flush, afterImport = { vm.onResume() })
+                XdCacheBudgetCard()
                 XdUserDataCard()
             }
         })
@@ -238,6 +268,8 @@ private fun Summary(
 ) {
     val c = Xd.colors
     val context = LocalContext.current
+    val toast = LocalXdToast.current
+    val scope = rememberCoroutineScope()
     val changed = SettingsSchema.allSettings.filter { it !is Setting.Action || it.name == "vulkan_lib_path" }.filter { editing.changed(it) }
     var lastDriver by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(Unit) {
@@ -248,6 +280,7 @@ private fun Summary(
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val wide = maxWidth > 620.dp
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            PowerProfilesCard(editing)
             XdCard(title = stringResource(R.string.xd_set_summary_changed), icon = XdIcons.sliders, trailing = changed.size.toString()) {
                 if (changed.isEmpty()) Text(stringResource(R.string.xd_set_summary_all_default), style = XdText.note, color = c.fg3)
                 changed.forEachIndexed { i, s ->
@@ -263,11 +296,24 @@ private fun Summary(
                 if (gameValues.isEmpty()) Text(stringResource(R.string.xd_set_summary_no_games), style = XdText.note, color = c.fg3)
                 gameValues.entries.forEachIndexed { i, (title, own) ->
                     val names = own.keys.mapNotNull { SettingsSchema.byKey[it] }.map { settingTitle(it) }
-                    XdListRow(links.gameName(title) ?: title, divider = i < gameValues.size - 1,
-                        lead = { GameThumb(links.gameArt(title), links.gameName(title) ?: title) },
+                    val gameName = links.gameName(title) ?: title
+                    XdListRow(gameName, divider = i < gameValues.size - 1,
+                        lead = { GameThumb(links.gameArt(title), gameName) },
                         subtitle = names.take(4).joinToString(" · ") + if (names.size > 4) " · +${names.size - 4}" else "") {
+                        XdButton(stringResource(R.string.xd_set_summary_reset), {
+                            scope.launch {
+                                runCatching { vm.clearGameOverrides(title) }.onSuccess { before ->
+                                    if (before != null) {
+                                        toast.show(context.getString(R.string.xd_set_summary_reset_done, gameName),
+                                            context.getString(R.string.xd_undo)) {
+                                            vm.undoClearGameOverrides(title, before)
+                                        }
+                                    }
+                                }.onFailure { toast.show(context.getString(R.string.xd_set_summary_reset_failed, gameName)) }
+                            }
+                        }, size = XdButtonSize.SM, kind = XdButtonKind.GHOST, icon = XdIcons.reset)
                         if (links.onGameSettings != null && links.gameName(title) != null) {
-                            XdButton(stringResource(R.string.xd_data_open), { links.onGameSettings.invoke(title) }, size = XdButtonSize.SM, kind = XdButtonKind.GHOST)
+                            XdButton(stringResource(R.string.xd_data_open), { links.onGameSettings.invoke(title) }, size = XdButtonSize.SM, kind = XdButtonKind.GHOST, icon = XdIcons.gear)
                         }
                     }
                 }
@@ -276,6 +322,7 @@ private fun Summary(
                 left = {
                     XdCard(title = stringResource(R.string.xd_set_interface), icon = XdIcons.monitor) {
                         InputModeOption()
+                        X360ExperienceOption()
                         SettingLevelOption(panelLevel.level) { panelLevel.level = it }
                     }
                 },
@@ -312,7 +359,7 @@ private fun OverridingSheet(s: Setting, gameValues: Map<String, Map<String, Stri
                     subtitle = stringResource(R.string.xd_set_overriding_uses, valueLabel(s, own.getValue(s.key)))) {
                     if (links.onGameSettings != null && links.gameName(title) != null) {
                         XdButton(stringResource(R.string.xd_set_overriding_open), { onDismiss(); links.onGameSettings.invoke(title) },
-                            size = XdButtonSize.SM, kind = XdButtonKind.GHOST)
+                            size = XdButtonSize.SM, kind = XdButtonKind.GHOST, icon = XdIcons.gear)
                     }
                 }
             }
@@ -348,7 +395,7 @@ private fun UpdatesBody() {
             XdKv(listOf(
                 stringResource(R.string.xd_set_version_installed) to xendroid.compose.BuildConfig.VERSION_NAME,
                 stringResource(R.string.xd_set_version_checked) to (last?.let {
-                    android.text.format.DateUtils.getRelativeTimeSpanString(it, System.currentTimeMillis(), android.text.format.DateUtils.MINUTE_IN_MILLIS).toString()
+                    xendroid.compose.core.relativeAgo(context, it, inSentence = false)
                 } ?: stringResource(R.string.xd_lib_never)),
             ))
             XdButton(stringResource(if (update.checking) R.string.xd_up_checking else R.string.lib_menu_updates), { update.check(context, scope) },

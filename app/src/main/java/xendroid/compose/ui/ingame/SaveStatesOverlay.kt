@@ -2,6 +2,7 @@
 
 package xendroid.compose.ui.ingame
 
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -42,7 +43,10 @@ import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.AlignmentLine
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.HorizontalAlignmentLine
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -57,14 +61,18 @@ import coil.request.CachePolicy
 import coil.request.ImageRequest
 import java.text.DateFormat
 import java.util.Date
+import kotlin.math.max
 import xendroid.compose.R
 import xendroid.compose.savestate.SaveStateBanner
 import xendroid.compose.savestate.SaveStateBusyKind
 import xendroid.compose.savestate.SaveStateBusyOp
+import xendroid.compose.savestate.SaveStateConfirm
+import xendroid.compose.savestate.SaveStateConfirmKind
 import xendroid.compose.savestate.SaveStateOpStatus
 import xendroid.compose.savestate.SaveStateRepository
 import xendroid.compose.savestate.SaveStateSlot
 import xendroid.compose.savestate.SaveStateStatusMapper
+import xendroid.compose.savestate.SaveStatesSection
 import xendroid.compose.savestate.SaveStatesUiState
 import xendroid.compose.ui.design.CHints
 import xendroid.compose.ui.design.LocalSwapConfirm
@@ -76,6 +84,7 @@ import xendroid.compose.ui.design.XdEmpty
 import xendroid.compose.ui.design.XdHint
 import xendroid.compose.ui.design.XdIconButton
 import xendroid.compose.ui.design.XdIcons
+import xendroid.compose.ui.design.XdSkin
 import xendroid.compose.ui.design.XdText
 import xendroid.compose.ui.design.verticalScrollFade
 import xendroid.compose.ui.panel.GuestPanelOption
@@ -91,18 +100,38 @@ import xendroid.compose.ui.panel.GuestPanelOption
 fun SaveStatesOverlay(
     state: SaveStatesUiState,
     onSelectSlot: (Int) -> Unit,
+    onSection: (SaveStatesSection) -> Unit,
     onSave: () -> Unit,
     onLoad: () -> Unit,
-    onUndo: () -> Unit,
     onAskDelete: () -> Unit,
-    onCancelDelete: () -> Unit,
-    onConfirmDelete: () -> Unit,
+    onCancelConfirm: () -> Unit,
+    onConfirm: () -> Unit,
     onClose: () -> Unit,
     onColumnsChanged: (Int) -> Unit,
+    /** Puts the game back as it was before the last load. */
+    onUndo: () -> Unit,
     modifier: Modifier = Modifier,
+    /** The Xbox 360 Experience's Guide layout is up (the menu was opened as the Guide, not the side bar). */
+    guide: Boolean = false,
+    /** The player's picture for the Guide's head; null when there is none. */
+    player: Any? = null,
+    /** The menu's head and figures (the game, its art, the clock) for the side bar's page; null when it is not at hand. */
+    menu: InGameMenuModel? = null,
 ) {
     val c = Xd.colors
     val controller = Xd.controller
+    // The Xbox 360 Experience draws this screen in the layout the menu was opened in: as the Guide's page (SaveStatesGuide)
+    // from the Guide, as the side bar's page (SaveStatesMetro) from the side bar.
+    if (XdSkin.x360) {
+        if (guide) SaveStatesGuide(
+            state, controller, player, onSelectSlot, onSection, onSave, onLoad, onAskDelete, onCancelConfirm, onConfirm, onClose,
+            onColumnsChanged, onUndo,
+        ) else SaveStatesMetro(
+            state, menu, controller, onSelectSlot, onSection, onSave, onLoad, onAskDelete, onCancelConfirm, onConfirm, onClose,
+            onColumnsChanged, onUndo,
+        )
+        return
+    }
     val scrimInteraction = remember { MutableInteractionSource() }
     val panelInteraction = remember { MutableInteractionSource() }
     BoxWithConstraints(
@@ -111,7 +140,7 @@ fun SaveStatesOverlay(
             .background(c.scrim)
             .focusProperties { canFocus = false }
             .clickable(interactionSource = scrimInteraction, indication = null) {
-                if (!state.isBusy && !state.isConfirmingDelete) onClose()
+                if (!state.isBusy && !state.isConfirming) onClose()
             },
         contentAlignment = Alignment.Center,
     ) {
@@ -161,9 +190,10 @@ fun SaveStatesOverlay(
                 SaveStatesHeader(
                     state = state,
                     short = short,
-                    onUndo = onUndo,
                     onClose = onClose,
                 )
+
+                SaveStatesSectionSwitch(state = state, short = short, onSection = onSection)
 
                 val showGuardBanner = state.canSaveStatus != SaveStateOpStatus.OK &&
                     state.busy?.kind != SaveStateBusyKind.REFRESHING
@@ -185,7 +215,7 @@ fun SaveStatesOverlay(
                             .weight(1f)
                             .fillMaxWidth()
                             .verticalScrollFade(scrollState)
-                            .verticalScroll(scrollState),
+                            .verticalScrollAtChosenSlot(scrollState),
                         verticalArrangement = Arrangement.spacedBy(if (short) 8.dp else 10.dp),
                     ) {
                         val rows = state.slots.chunked(columns)
@@ -200,13 +230,14 @@ fun SaveStatesOverlay(
                                     SaveStateSlotCard(
                                         slot = slot,
                                         selected = isSelected,
-                                        enabled = !state.isBusy && !state.isConfirmingDelete,
+                                        enabled = !state.isBusy && !state.isConfirming,
+                                        dim = state.section == SaveStatesSection.LOAD && !slot.loadable,
                                         compact = short,
                                         onClick = { onSelectSlot(gridIndex) },
                                         modifier = Modifier
                                             .weight(1f)
                                             .then(
-                                                if (isSelected) Modifier.bringIntoViewRequester(selectedCardRequester)
+                                                if (isSelected) Modifier.chosenSlot().bringIntoViewRequester(selectedCardRequester)
                                                 else Modifier,
                                             ),
                                     )
@@ -225,18 +256,20 @@ fun SaveStatesOverlay(
                     controller = controller,
                     onSave = onSave,
                     onLoad = onLoad,
-                    onUndo = onUndo,
+                    onSection = onSection,
                     onAskDelete = onAskDelete,
+                    onUndo = onUndo,
                     onClose = onClose,
                 )
             }
 
-            if (state.confirmDeleteSlot != null && !state.isBusy) {
-                SaveStateDeleteConfirmOverlay(
-                    slotIndex = state.confirmDeleteSlot,
-                    selectedButton = state.confirmDeleteButton,
-                    onCancel = onCancelDelete,
-                    onConfirm = onConfirmDelete,
+            val question = state.confirm
+            if (question != null && !state.isBusy) {
+                SaveStateConfirmOverlay(
+                    question = question,
+                    selectedButton = state.confirmButton,
+                    onCancel = onCancelConfirm,
+                    onConfirm = onConfirm,
                 )
             }
 
@@ -247,11 +280,40 @@ fun SaveStatesOverlay(
     }
 }
 
+/** Where the chosen slot ends inside the scrolled list. */
+private val ChosenSlotBottom = HorizontalAlignmentLine(::max)
+
+/** Marks the chosen slot for [verticalScrollAtChosenSlot]. */
+internal fun Modifier.chosenSlot(): Modifier = layout { measurable, constraints ->
+    val placeable = measurable.measure(constraints)
+    layout(placeable.width, placeable.height, mapOf(ChosenSlotBottom to placeable.height)) { placeable.place(0, 0) }
+}
+
+/** A [verticalScroll] that is already at the [chosenSlot] when first drawn, with no scroll run after that frame. */
+@Composable
+internal fun Modifier.verticalScrollAtChosenSlot(scroll: ScrollState): Modifier {
+    val viewport = remember(scroll) { IntArray(1) }
+    val opened = remember(scroll) { BooleanArray(1) }
+    return layout { measurable, constraints ->
+        viewport[0] = constraints.maxHeight
+        val placeable = measurable.measure(constraints)
+        layout(placeable.width, placeable.height) { placeable.place(0, 0) }
+    }.verticalScroll(scroll).layout { measurable, constraints ->
+        val placeable = measurable.measure(constraints)
+        val bottom = placeable[ChosenSlotBottom]
+        if (!opened[0] && bottom != AlignmentLine.Unspecified) {
+            opened[0] = true
+            // The list is measured before it is placed, so the first placement already uses this offset.
+            scroll.dispatchRawDelta((bottom - viewport[0] - scroll.value).toFloat())
+        }
+        layout(placeable.width, placeable.height) { placeable.place(0, 0) }
+    }
+}
+
 @Composable
 private fun SaveStatesHeader(
     state: SaveStatesUiState,
     short: Boolean,
-    onUndo: () -> Unit,
     onClose: () -> Unit,
 ) {
     val c = Xd.colors
@@ -271,7 +333,7 @@ private fun SaveStatesHeader(
         }
         Column(Modifier.weight(1f)) {
             Text(
-                text = stringResource(R.string.savestate_title),
+                text = stringResource(state.section.titleRes()),
                 style = if (short) XdText.h1 else XdText.h2,
                 color = c.fg,
                 maxLines = 1,
@@ -291,16 +353,6 @@ private fun SaveStatesHeader(
                 )
             }
         }
-        if (state.hasUndo) {
-            XdButton(
-                text = stringResource(R.string.savestate_action_undo),
-                onClick = onUndo,
-                kind = XdButtonKind.SECONDARY,
-                size = XdButtonSize.SM,
-                icon = XdIcons.reset,
-                enabled = state.canUndoNow,
-            )
-        }
         XdIconButton(
             icon = XdIcons.x,
             contentDescription = stringResource(R.string.xd_close),
@@ -308,6 +360,24 @@ private fun SaveStatesHeader(
             enabled = !state.isBusy,
             size = if (short) 38.dp else 40.dp,
         )
+    }
+}
+
+/** The two sections as a pair of buttons under the title, the open one filled. */
+@Composable
+private fun SaveStatesSectionSwitch(state: SaveStatesUiState, short: Boolean, onSection: (SaveStatesSection) -> Unit) {
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        for (section in SaveStatesSection.entries) {
+            XdButton(
+                text = stringResource(section.titleRes()),
+                onClick = { onSection(section) },
+                kind = if (section == state.section) XdButtonKind.PRIMARY else XdButtonKind.SECONDARY,
+                size = if (short) XdButtonSize.SM else XdButtonSize.MD,
+                icon = if (section == SaveStatesSection.SAVE) XdIcons.save else XdIcons.play,
+                enabled = !state.isBusy && !state.isConfirming,
+                modifier = Modifier.weight(1f),
+            )
+        }
     }
 }
 
@@ -319,17 +389,17 @@ private fun SaveStatesGuardBanner(status: SaveStateOpStatus) {
         Modifier
             .fillMaxWidth()
             .clip(shape)
-            .background(c.warn.copy(alpha = 0.14f))
+            .background(c.warnTone.ground)
             .border(1.dp, c.warn.copy(alpha = 0.6f), shape)
             .padding(horizontal = 12.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Icon(XdIcons.warn, null, Modifier.size(16.dp), tint = c.warn)
+        Icon(XdIcons.warn, null, Modifier.size(16.dp), tint = c.warnTone.ink)
         Text(
             text = stringResource(SaveStateStatusMapper.errorMessageRes(status)),
             style = XdText.note,
-            color = c.warn,
+            color = c.warnTone.ink,
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
         )
@@ -340,9 +410,9 @@ private fun SaveStatesGuardBanner(status: SaveStateOpStatus) {
 private fun SaveStatesFeedbackBanner(banner: SaveStateBanner) {
     val c = Xd.colors
     val shape = RoundedCornerShape(12.dp)
-    val bg = if (banner.isError) c.nothing.copy(alpha = 0.16f) else c.ok.copy(alpha = 0.14f)
+    val tone = if (banner.isError) c.errorTone else c.okTone
     val border = if (banner.isError) c.nothing.copy(alpha = 0.55f) else c.ok.copy(alpha = 0.55f)
-    val fg = if (banner.isError) c.errText else c.ok
+    val fg = tone.ink
     val icon = if (banner.isError) XdIcons.alert else XdIcons.checkCircle
     val message = if (banner.arg != null) {
         stringResource(banner.messageRes, banner.arg)
@@ -353,7 +423,7 @@ private fun SaveStatesFeedbackBanner(banner: SaveStateBanner) {
         Modifier
             .fillMaxWidth()
             .clip(shape)
-            .background(bg)
+            .background(tone.ground)
             .border(1.dp, border, shape)
             .padding(horizontal = 12.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -375,6 +445,7 @@ private fun SaveStateSlotCard(
     slot: SaveStateSlot,
     selected: Boolean,
     enabled: Boolean,
+    dim: Boolean,
     compact: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
@@ -388,11 +459,13 @@ private fun SaveStateSlotCard(
     Column(
         modifier
             .semantics(mergeDescendants = true) { this.selected = selected }
-            .clip(shape)
-            .background(bg)
+            // Fill and edge stay outside the clip's layer: a phone has shown these cards without both, and then a
+            // controller player cannot tell where they are.
+            .background(bg, shape)
             .border(borderWidth, borderColor, shape)
+            .clip(shape)
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
-            .alpha(if (enabled) 1f else 0.7f)
+            .alpha(if (dim) 0.5f else if (enabled) 1f else 0.7f)
             .padding(if (compact) 6.dp else 8.dp),
         verticalArrangement = Arrangement.spacedBy(if (compact) 5.dp else 6.dp),
     ) {
@@ -560,63 +633,77 @@ private fun SaveStatesActionBar(
     controller: Boolean,
     onSave: () -> Unit,
     onLoad: () -> Unit,
-    onUndo: () -> Unit,
+    onSection: (SaveStatesSection) -> Unit,
     onAskDelete: () -> Unit,
+    onUndo: () -> Unit,
     onClose: () -> Unit,
 ) {
     val buttonSize = if (short) XdButtonSize.SM else XdButtonSize.MD
+    val loading = state.section == SaveStatesSection.LOAD
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Row(
             Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            XdButton(
-                text = stringResource(R.string.savestate_action_save),
-                onClick = onSave,
-                kind = XdButtonKind.PRIMARY,
-                size = buttonSize,
-                icon = XdIcons.save,
-                enabled = state.canSaveSelected,
-                modifier = Modifier.weight(1f),
-            )
-            XdButton(
-                text = stringResource(R.string.savestate_action_load),
-                onClick = onLoad,
-                kind = XdButtonKind.SECONDARY,
-                size = buttonSize,
-                icon = XdIcons.play,
-                enabled = state.canLoadSelected,
-                modifier = Modifier.weight(1f),
-            )
-            XdButton(
-                text = stringResource(R.string.savestate_action_delete),
-                onClick = onAskDelete,
-                kind = XdButtonKind.DANGER,
-                size = buttonSize,
-                icon = XdIcons.trash,
-                enabled = state.canDeleteSelected,
-            )
+            if (loading) {
+                XdButton(
+                    text = stringResource(R.string.savestate_action_load),
+                    onClick = onLoad,
+                    kind = XdButtonKind.PRIMARY,
+                    size = buttonSize,
+                    icon = XdIcons.play,
+                    enabled = state.canLoadSelected,
+                    modifier = Modifier.weight(1f),
+                )
+                if (state.hasUndo) XdButton(
+                    text = stringResource(R.string.savestate_action_undo),
+                    onClick = onUndo,
+                    kind = XdButtonKind.SECONDARY,
+                    size = buttonSize,
+                    icon = XdIcons.reset,
+                    enabled = state.canUndoLoad,
+                )
+            } else {
+                XdButton(
+                    text = stringResource(R.string.savestate_action_save),
+                    onClick = onSave,
+                    kind = XdButtonKind.PRIMARY,
+                    size = buttonSize,
+                    icon = XdIcons.save,
+                    enabled = state.canSaveSelected,
+                    modifier = Modifier.weight(1f),
+                )
+                XdButton(
+                    text = stringResource(R.string.savestate_action_delete),
+                    onClick = onAskDelete,
+                    kind = XdButtonKind.DANGER,
+                    size = buttonSize,
+                    icon = XdIcons.trash,
+                    enabled = state.canDeleteSelected,
+                )
+            }
         }
         if (controller) {
             val swap = LocalSwapConfirm.current
             val confirmGlyph = if (swap) "B" else "A"
             val backGlyph = if (swap) "A" else "B"
+            val other = if (loading) SaveStatesSection.SAVE else SaveStatesSection.LOAD
             val hints = buildList {
-                when {
-                    state.canLoadSelected -> add(XdHint(confirmGlyph, stringResource(R.string.savestate_hint_load), onLoad))
-                    state.canSaveSelected -> add(XdHint(confirmGlyph, stringResource(R.string.savestate_hint_save), onSave))
+                if (state.isConfirming) {
+                    add(XdHint(confirmGlyph, stringResource(R.string.xd_hint_select)))
+                    add(XdHint(backGlyph, stringResource(R.string.xd_hint_back)))
+                } else {
+                    if (loading) {
+                        if (state.canLoadSelected) add(XdHint(confirmGlyph, stringResource(R.string.savestate_hint_load), onLoad))
+                        if (state.canUndoLoad) add(XdHint("Y", stringResource(R.string.savestate_action_undo), onUndo))
+                    } else {
+                        if (state.canSaveSelected) add(XdHint(confirmGlyph, stringResource(R.string.savestate_hint_save), onSave))
+                        if (state.canDeleteSelected) add(XdHint("X", stringResource(R.string.savestate_hint_delete), onAskDelete))
+                    }
+                    add(XdHint("LB/RB", stringResource(R.string.xd_hint_tabs)) { onSection(other) })
+                    add(XdHint(backGlyph, stringResource(R.string.xd_hint_back), onClose))
                 }
-                if (state.canSaveSelected) {
-                    add(XdHint("X", stringResource(R.string.savestate_hint_save), onSave))
-                }
-                if (state.canUndoNow) {
-                    add(XdHint("Y", stringResource(R.string.savestate_hint_undo), onUndo))
-                }
-                if (state.canDeleteSelected) {
-                    add(XdHint("RB", stringResource(R.string.savestate_hint_delete), onAskDelete))
-                }
-                add(XdHint(backGlyph, stringResource(R.string.xd_hint_back), onClose))
             }
             CHints(hints, Modifier.clip(RoundedCornerShape(12.dp)), scrim = false)
         }
@@ -624,8 +711,8 @@ private fun SaveStatesActionBar(
 }
 
 @Composable
-private fun SaveStateDeleteConfirmOverlay(
-    slotIndex: Int,
+private fun SaveStateConfirmOverlay(
+    question: SaveStateConfirm,
     selectedButton: Int,
     onCancel: () -> Unit,
     onConfirm: () -> Unit,
@@ -655,12 +742,12 @@ private fun SaveStateDeleteConfirmOverlay(
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Text(
-                text = stringResource(R.string.savestate_delete_title, saveStateSlotLabelRes(slotIndex)),
+                text = stringResource(question.kind.titleRes(), saveStateSlotLabelRes(question.slotIndex)),
                 style = XdText.h2,
                 color = c.fg,
             )
             Text(
-                text = stringResource(R.string.savestate_delete_body),
+                text = stringResource(question.kind.bodyRes()),
                 style = XdText.bodySm,
                 color = c.fg2,
             )
@@ -671,10 +758,10 @@ private fun SaveStateDeleteConfirmOverlay(
                 modifier = Modifier.padding(top = 4.dp),
             )
             GuestPanelOption(
-                label = stringResource(R.string.savestate_action_delete),
+                label = stringResource(question.kind.actionRes()),
                 selected = selectedButton == 1,
                 onClick = onConfirm,
-                danger = true,
+                danger = question.kind == SaveStateConfirmKind.DELETE,
             )
         }
     }

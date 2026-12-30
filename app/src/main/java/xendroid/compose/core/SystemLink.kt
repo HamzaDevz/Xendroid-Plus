@@ -2,53 +2,132 @@ package xendroid.compose.core
 
 import android.content.Context
 import android.net.ConnectivityManager
-import android.net.LinkProperties
 import android.net.NetworkCapabilities
 import android.net.wifi.WifiManager
 import java.net.Inet4Address
+import java.net.Inet6Address
+import java.net.InetAddress
+import java.net.NetworkInterface
+import java.net.URI
+import java.net.URLDecoder
+import java.net.URLEncoder
 import java.security.SecureRandom
 
 /**
- * What the core's system link (xenia/kernel/systemlink.cc) needs from Android: this device's IPv4
- * address and its network's broadcast address, an Ethernet address of its own, and the Wi-Fi
- * multicast lock, without which many phones drop the broadcasts the other consoles send.
- *
- * They reach the core as launch cvars, never written to a config file: the address changes with
- * the network, and the Ethernet address must not travel with a copied config.
+ * What the core's system link (xenia/kernel/systemlink.cc) and Netplay need from Android:
+ * - IPv4 address + broadcast (supporting Wi-Fi, Android Wi-Fi Hotspot/tethering, Ethernet, and VPN)
+ * - Deduplicated local IPv4 + global IPv6 host addresses for ICE (`--systemlink_local_addrs`)
+ * - Locally administered Ethernet MAC (`--systemlink_mac`)
+ * - Wi-Fi multicast lock (`MulticastLock`)
+ * - Compact P2P invite tokens (`XDP2O:` / `XDP2A:`) and `xendroid://join?...` deep-links.
  */
 object SystemLink {
     const val SECTION = "Network"
     const val ENABLED = "systemlink"
+    const val MODE = "systemlink_mode"
+    const val UPNP = "systemlink_upnp"
+    const val PORT_OFFSET = "systemlink_port_offset"
+    const val SIGNALING_URL = "systemlink_signaling_url"
+    const val STUN_SERVER = "systemlink_stun_server"
     const val PEERS = "systemlink_peers"
+    const val RELAY = "systemlink_relay"
+    const val ROOM = "systemlink_room"
+
+    const val LIVE_SECTION = "Live"
+    const val LIVE_NETWORK_MODE = "network_mode"
+    const val LIVE_API_ADDRESS = "api_address"
+    const val LIVE_API_LIST = "api_list"
+    const val LIVE_UPNP = "upnp"
+    const val DEFAULT_API_ADDRESS = "https://xenia-netplay-2a0298c0e3f4.herokuapp.com/"
+
+    const val DEFAULT_RELAY_PORT = 30740
+    const val ROOM_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    const val P2P_OFFER_PREFIX = "XDP2O:"
+    const val P2P_ANSWER_PREFIX = "XDP2A:"
+    const val JOIN_SCHEME = "xendroid"
+    const val JOIN_HOST = "join"
 
     private const val PREFS = "system_link"
     private const val KEY_MAC = "mac"
+    private val TITLE_ID_REGEX = Regex("^[0-9A-Fa-f]{8}$")
+    private val MAC = Regex("([0-9A-F]{2}:){5}[0-9A-F]{2}")
+
+    /** Interface name prefixes by preference: Wi-Fi client first, then Hotspot, Ethernet, tethering. */
+    private val INTERFACE_KINDS = listOf(
+        "wlan" to "Wi-Fi",
+        "swlan" to "Hotspot",
+        "ap" to "Hotspot",
+        "softap" to "Hotspot",
+        "wifi" to "Wi-Fi",
+        "eth" to "Ethernet",
+        "rndis" to "USB tethering",
+        "usb" to "USB tethering",
+        "bt-pan" to "Bluetooth tethering",
+    )
+
+    data class LocalInterfaceAddress(
+        val interfaceName: String,
+        val kind: String,
+        val address: InetAddress,
+        val ip: String,
+        val prefixLength: Int,
+        val isIpv6: Boolean,
+    )
+
+    sealed interface JoinInvite {
+        val titleId: String?
+
+        data class P2pOffer(val invite: String, override val titleId: String? = null) : JoinInvite
+        data class P2pAnswer(val invite: String, override val titleId: String? = null) : JoinInvite
+        data class WorkerRoom(
+            val room: String,
+            val signalingUrl: String? = null,
+            override val titleId: String? = null,
+        ) : JoinInvite
+
+        data class RelayRoom(
+            val relay: String,
+            val room: String,
+            override val titleId: String? = null,
+        ) : JoinInvite
+    }
 
     /**
-     * The launch cvars. [overVpn]: other consoles are named (systemlink_peers), so a VPN's address
-     * is the one to give them; otherwise the Wi-Fi's, where the broadcasts go. Without an IPv4
-     * network only the Ethernet address goes (the core finds an interface itself).
+     * Launch cvars passed to native core.
      */
-    fun launchArgs(context: Context, overVpn: Boolean): List<String> = buildList {
+    fun launchArgs(
+        context: Context,
+        overVpn: Boolean,
+        pendingP2pInvite: String? = null,
+    ): List<String> = buildList {
         add("--systemlink_mac=${macAddress(context)}")
-        val link = activeLink(context, overVpn) ?: return@buildList
-        val v4 = link.linkAddresses.firstOrNull { it.address is Inet4Address } ?: return@buildList
-        val address = v4.address.address
-        val bits = v4.prefixLength.coerceIn(0, 32)
+
+        val localIfaces = collectLocalInterfaceAddresses()
+        val localCsv = formatLocalAddrsCsv(localIfaces)
+        if (localCsv.isNotEmpty()) {
+            add("--systemlink_local_addrs=$localCsv")
+        }
+
+        val cleanInvite = pendingP2pInvite?.trim()?.takeIf { isValidP2pToken(it) }
+        if (cleanInvite != null) {
+            add("--systemlink_p2p_invite=$cleanInvite")
+        }
+
+        val v4 = activeIpv4AndPrefix(context, overVpn, localIfaces) ?: return@buildList
+        val address = v4.first.address
+        val bits = v4.second.coerceIn(0, 32)
         add("--systemlink_address=${dotted(address)}")
         add("--systemlink_broadcast=${dotted(broadcast(address, bits))}/$bits")
     }
 
-    /** The Wi-Fi multicast lock, held while a game runs with system link; null without Wi-Fi. */
+    /** The Wi-Fi multicast lock, held while a game runs with LAN/UPnP/Auto; null without Wi-Fi. */
     fun multicastLock(context: Context): WifiManager.MulticastLock? =
         context.applicationContext.getSystemService(WifiManager::class.java)
             ?.createMulticastLock("Xendroid+ system link")
             ?.apply { setReferenceCounted(false) }
 
     /**
-     * This device's Ethernet address for its XNADDR, made once and kept: two devices with one
-     * address confuse the titles' peer lists. Microsoft's prefix marked locally administered, so no
-     * real console has it.
+     * This device's Ethernet address for its XNADDR, made once and kept.
      */
     fun macAddress(context: Context): String {
         val prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -64,20 +143,297 @@ object SystemLink {
         context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().remove(KEY_MAC).apply()
     }
 
-    /** The network to play on: a VPN with IPv4 when asked for and up, else the Wi-Fi (or the active one). */
-    private fun activeLink(context: Context, overVpn: Boolean): LinkProperties? {
-        val cm = context.applicationContext.getSystemService(ConnectivityManager::class.java) ?: return null
-        @Suppress("DEPRECATION")
-        val networks = cm.allNetworks
-        val vpn = if (!overVpn) null else networks.firstOrNull {
-            cm.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true &&
-                cm.getLinkProperties(it)?.linkAddresses?.any { a -> a.address is Inet4Address } == true
+    internal fun rankInterface(interfaceName: String): Int {
+        val name = interfaceName.lowercase()
+        return INTERFACE_KINDS.indexOfFirst { (prefix, _) -> name.startsWith(prefix) }
+    }
+
+    internal fun interfaceKindOf(interfaceName: String): String? =
+        INTERFACE_KINDS.getOrNull(rankInterface(interfaceName))?.second
+
+    private val VPN_PREFIXES = listOf("tun", "tap", "wg", "tailscale")
+
+    internal fun isVpnInterface(interfaceName: String): Boolean {
+        val name = interfaceName.lowercase()
+        return VPN_PREFIXES.any { name.startsWith(it) }
+    }
+
+    /** 100.64.0.0/10, the range carriers and Tailscale share. */
+    internal fun isCgnat(address: InetAddress): Boolean {
+        if (address !is Inet4Address) return false
+        val b = address.address
+        return (b[0].toInt() and 0xFF) == 100 && (b[1].toInt() and 0xC0) == 0x40
+    }
+
+    /** CGNAT counts only on a VPN: on mobile data it is the carrier's, unreachable by peers. */
+    internal fun isUsableLocalIpv4(interfaceName: String, address: InetAddress): Boolean {
+        if (address !is Inet4Address) return false
+        if (address.isLoopbackAddress || address.isLinkLocalAddress || address.isAnyLocalAddress || address.isMulticastAddress) return false
+        return (rankInterface(interfaceName) >= 0 && address.isSiteLocalAddress) ||
+            (isVpnInterface(interfaceName) && (address.isSiteLocalAddress || isCgnat(address)))
+    }
+
+    /** LAN first, then VPN, then the rest. */
+    internal fun sortRankOf(interfaceName: String): Int {
+        val rank = rankInterface(interfaceName)
+        return when {
+            rank >= 0 -> rank
+            isVpnInterface(interfaceName) -> 50
+            else -> 100
         }
-        val wifi = networks.firstOrNull {
-            cm.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+    }
+
+    internal data class RawAddress(val interfaceName: String, val address: InetAddress, val prefixLength: Int)
+
+    /** The addresses worth offering to peers, best first. */
+    internal fun selectLocalAddresses(raw: List<RawAddress>): List<LocalInterfaceAddress> =
+        raw.mapNotNull { (name, addr, length) ->
+            if (addr.isLoopbackAddress || addr.isAnyLocalAddress || addr.isMulticastAddress) return@mapNotNull null
+            val ip: String
+            val prefix: Int
+            when (addr) {
+                is Inet4Address -> {
+                    if (!isUsableLocalIpv4(name, addr)) return@mapNotNull null
+                    ip = addr.hostAddress.orEmpty()
+                    prefix = if (length in 1..32) length else 24
+                }
+                is Inet6Address -> {
+                    if (addr.isLinkLocalAddress || addr.isSiteLocalAddress) return@mapNotNull null
+                    ip = addr.hostAddress.orEmpty().substringBefore('%')
+                    if (ip.isEmpty() || ip == "::1") return@mapNotNull null
+                    prefix = length.coerceIn(0, 128)
+                }
+                else -> return@mapNotNull null
+            }
+            val kind = interfaceKindOf(name) ?: if (isVpnInterface(name)) "VPN" else "Other"
+            LocalInterfaceAddress(name, kind, addr, ip, prefix, isIpv6 = addr is Inet6Address)
         }
-        val network = vpn ?: wifi ?: cm.activeNetwork ?: return null
-        return cm.getLinkProperties(network)
+            .sortedWith(compareBy({ sortRankOf(it.interfaceName) }, { it.isIpv6 }, { it.interfaceName }))
+            .distinctBy { it.ip }
+
+    /** Collects the private IPv4 of LAN and VPN (also 100.64/10 on VPN only) and global IPv6. */
+    fun collectLocalInterfaceAddresses(): List<LocalInterfaceAddress> = runCatching {
+        val raw = mutableListOf<RawAddress>()
+        val ifaces = NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+        for (nif in ifaces) {
+            val up = runCatching { nif.isUp }.getOrDefault(false)
+            val loopback = runCatching { nif.isLoopback }.getOrDefault(true)
+            if (!up || loopback || nif.isVirtual) continue
+            for (ia in nif.interfaceAddresses) {
+                val addr = ia.address ?: continue
+                raw.add(RawAddress(nif.name, addr, ia.networkPrefixLength.toInt()))
+            }
+        }
+        selectLocalAddresses(raw)
+    }.getOrDefault(emptyList())
+
+    internal fun formatLocalAddrsCsv(addresses: List<LocalInterfaceAddress>): String =
+        addresses.map { it.ip }.filter { it.isNotBlank() }.distinct().joinToString(",")
+
+    fun collectLocalAddrsCsv(): String = formatLocalAddrsCsv(collectLocalInterfaceAddresses())
+
+    private fun activeIpv4AndPrefix(
+        context: Context,
+        overVpn: Boolean,
+        localIfaces: List<LocalInterfaceAddress>,
+    ): Pair<InetAddress, Int>? {
+        val cm = context.applicationContext.getSystemService(ConnectivityManager::class.java)
+        if (cm != null) {
+            @Suppress("DEPRECATION")
+            val networks = cm.allNetworks
+            if (overVpn) {
+                val vpnV4 = networks.firstNotNullOfOrNull { net ->
+                    if (cm.getNetworkCapabilities(net)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true) {
+                        cm.getLinkProperties(net)?.linkAddresses?.firstOrNull { it.address is Inet4Address }
+                    } else null
+                }
+                if (vpnV4 != null) return vpnV4.address to vpnV4.prefixLength
+            }
+            val wifiV4 = networks.firstNotNullOfOrNull { net ->
+                if (cm.getNetworkCapabilities(net)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true) {
+                    cm.getLinkProperties(net)?.linkAddresses?.firstOrNull { it.address is Inet4Address }
+                } else null
+            }
+            if (wifiV4 != null) return wifiV4.address to wifiV4.prefixLength
+        }
+
+        // Fallback to ranked NetworkInterface scan (covers Android Wi-Fi Hotspot / tethering).
+        val rankedV4 = localIfaces.firstOrNull { !it.isIpv6 && rankInterface(it.interfaceName) >= 0 }
+        if (rankedV4 != null) {
+            return rankedV4.address to rankedV4.prefixLength
+        }
+
+        if (cm != null) {
+            val activeV4 = cm.getLinkProperties(cm.activeNetwork)?.linkAddresses
+                ?.firstOrNull { it.address is Inet4Address }
+            if (activeV4 != null) return activeV4.address to activeV4.prefixLength
+        }
+        return null
+    }
+
+    /** Generates a 6-character unambiguous room code (no 0/O/1/I). */
+    fun generateRoomCode(length: Int = 6, random: SecureRandom = SecureRandom()): String {
+        val len = length.coerceIn(1, 8)
+        return buildString(len) {
+            repeat(len) {
+                append(ROOM_ALPHABET[random.nextInt(ROOM_ALPHABET.length)])
+            }
+        }
+    }
+
+    /** Normalizes user input into an uppercase ASCII alphanumeric room code (max 8 chars). */
+    fun normalizeRoomCode(raw: String): String = buildString(8) {
+        for (ch in raw) {
+            val up = ch.uppercaseChar()
+            if (up in 'A'..'Z' || up in '0'..'9') {
+                append(up)
+                if (length == 8) break
+            }
+        }
+    }
+
+    /** Parses "host" or "host:port" (optional "udp://" prefix) into (host, port). */
+    fun parseRelayHostPort(raw: String): Pair<String, Int>? {
+        var trimmed = raw.trim().trim('"').trim()
+        if (trimmed.startsWith("udp://", ignoreCase = true)) {
+            trimmed = trimmed.substring(6)
+        }
+        if (trimmed.isEmpty()) return null
+        val colon = trimmed.lastIndexOf(':')
+        val host: String
+        val port: Int
+        if (colon >= 0) {
+            host = trimmed.substring(0, colon)
+            val portStr = trimmed.substring(colon + 1)
+            port = portStr.toIntOrNull() ?: return null
+            if (port !in 1..65535) return null
+        } else {
+            host = trimmed
+            port = DEFAULT_RELAY_PORT
+        }
+        if (host.isEmpty() || host.any { it <= ' ' || it == '/' }) return null
+        return host to port
+    }
+
+    /** Formats a shareable invite string with relay server and normalized room code. */
+    fun formatInvite(relay: String, room: String): String {
+        val normRoom = normalizeRoomCode(room)
+        val parsed = parseRelayHostPort(relay)
+        val relayText = if (parsed != null) "${parsed.first}:${parsed.second}" else relay.trim()
+        return if (relayText.isEmpty()) {
+            "Xendroid+ System Link Room: $normRoom"
+        } else {
+            "Xendroid+ System Link — Room: $normRoom | Relay: $relayText"
+        }
+    }
+
+    fun isValidP2pToken(raw: String): Boolean {
+        val t = raw.trim().trim('"')
+        if (t.startsWith(P2P_OFFER_PREFIX)) return t.length > P2P_OFFER_PREFIX.length
+        if (t.startsWith(P2P_ANSWER_PREFIX)) return t.length > P2P_ANSWER_PREFIX.length
+        return false
+    }
+
+    fun normalizeTitleId(raw: String?): String? =
+        raw?.trim()?.uppercase()?.takeIf { TITLE_ID_REGEX.matches(it) && it != "00000000" }
+
+    /** Builds a shareable `xendroid://join?...` deep-link for P2P invites, Worker rooms, or relay rooms. */
+    fun buildJoinUri(invite: JoinInvite): String {
+        val params = mutableListOf<Pair<String, String>>()
+        when (invite) {
+            is JoinInvite.P2pOffer -> {
+                val payload = invite.invite.trim().removePrefix(P2P_OFFER_PREFIX)
+                params += "v" to "2"
+                params += "t" to "o"
+                params += "d" to payload
+            }
+            is JoinInvite.P2pAnswer -> {
+                val payload = invite.invite.trim().removePrefix(P2P_ANSWER_PREFIX)
+                params += "v" to "2"
+                params += "t" to "a"
+                params += "d" to payload
+            }
+            is JoinInvite.WorkerRoom -> {
+                params += "room" to normalizeRoomCode(invite.room)
+                invite.signalingUrl?.trim()?.takeIf { it.isNotEmpty() }?.let { params += "sig" to it }
+            }
+            is JoinInvite.RelayRoom -> {
+                params += "relay" to invite.relay.trim()
+                params += "room" to normalizeRoomCode(invite.room)
+            }
+        }
+        normalizeTitleId(invite.titleId)?.let { params += "titleId" to it }
+        val query = params.joinToString("&") { (k, v) ->
+            "${URLEncoder.encode(k, "UTF-8")}=${URLEncoder.encode(v, "UTF-8")}"
+        }
+        return "$JOIN_SCHEME://$JOIN_HOST?$query"
+    }
+
+    /** Parses `xendroid://join?...` deep-links or pasted `XDP2O:` / `XDP2A:` tokens. */
+    fun parseJoinInput(raw: String?): JoinInvite? {
+        val trimmed = raw?.trim()?.trim('"').orEmpty()
+        if (trimmed.isEmpty()) return null
+        if (trimmed.startsWith(P2P_OFFER_PREFIX)) {
+            val payload = trimmed.removePrefix(P2P_OFFER_PREFIX).trim()
+            return if (payload.isNotEmpty()) JoinInvite.P2pOffer("$P2P_OFFER_PREFIX$payload") else null
+        }
+        if (trimmed.startsWith(P2P_ANSWER_PREFIX)) {
+            val payload = trimmed.removePrefix(P2P_ANSWER_PREFIX).trim()
+            return if (payload.isNotEmpty()) JoinInvite.P2pAnswer("$P2P_ANSWER_PREFIX$payload") else null
+        }
+        return parseJoinUri(trimmed)
+    }
+
+    fun parseJoinUri(rawUri: String?): JoinInvite? {
+        val trimmed = rawUri?.trim().orEmpty()
+        if (trimmed.isEmpty()) return null
+        val uri = runCatching { URI(trimmed) }.getOrNull() ?: return null
+        if (!JOIN_SCHEME.equals(uri.scheme, ignoreCase = true)) return null
+        if (!JOIN_HOST.equals(uri.host, ignoreCase = true)) return null
+        val query = parseQueryParams(uri.rawQuery.orEmpty())
+        val titleId = normalizeTitleId(query["titleId"] ?: query["tid"])
+
+        val v = query["v"]
+        val t = query["t"]?.lowercase()
+        val d = query["d"]?.trim()
+        if (v == "2" && !d.isNullOrEmpty()) {
+            return when (t) {
+                "o" -> JoinInvite.P2pOffer("$P2P_OFFER_PREFIX$d", titleId)
+                "a" -> JoinInvite.P2pAnswer("$P2P_ANSWER_PREFIX$d", titleId)
+                else -> null
+            }
+        }
+
+        val room = query["room"]?.let(::normalizeRoomCode)?.takeIf { it.isNotEmpty() }
+        val relay = query["relay"]?.trim()?.takeIf { it.isNotEmpty() }
+        val sig = (query["sig"] ?: query["signaling"])?.trim()?.takeIf { it.isNotEmpty() }
+
+        if (relay != null) {
+            return if (room != null && parseRelayHostPort(relay) != null) {
+                JoinInvite.RelayRoom(relay = relay, room = room, titleId = titleId)
+            } else {
+                null
+            }
+        }
+        if (room != null) {
+            return JoinInvite.WorkerRoom(room = room, signalingUrl = sig, titleId = titleId)
+        }
+        return null
+    }
+
+    private fun parseQueryParams(rawQuery: String): Map<String, String> {
+        if (rawQuery.isBlank()) return emptyMap()
+        val out = LinkedHashMap<String, String>()
+        for (pair in rawQuery.split('&')) {
+            if (pair.isEmpty()) continue
+            val eq = pair.indexOf('=')
+            val key = if (eq >= 0) pair.substring(0, eq) else pair
+            val value = if (eq >= 0) pair.substring(eq + 1) else ""
+            val dk = runCatching { URLDecoder.decode(key, "UTF-8") }.getOrDefault(key)
+            val dv = runCatching { URLDecoder.decode(value, "UTF-8") }.getOrDefault(value)
+            if (dk.isNotEmpty()) out[dk] = dv
+        }
+        return out
     }
 
     internal fun broadcast(address: ByteArray, bits: Int): ByteArray {
@@ -88,6 +444,29 @@ object SystemLink {
     }
 
     internal fun dotted(address: ByteArray): String = address.joinToString(".") { (it.toInt() and 0xFF).toString() }
+}
 
-    private val MAC = Regex("([0-9A-F]{2}:){5}[0-9A-F]{2}")
+/** Holds an optional P2P invite staged in main process until the next :emu game launch consumes it. */
+object StagedP2pInviteStore {
+    private const val PREFS = "system_link"
+    private const val KEY_PENDING_INVITE = "pending_p2p_invite"
+
+    fun stage(context: Context, invite: String?) {
+        val clean = invite?.trim()?.takeIf { SystemLink.isValidP2pToken(it) }
+        val prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        if (clean == null) prefs.edit().remove(KEY_PENDING_INVITE).apply()
+        else prefs.edit().putString(KEY_PENDING_INVITE, clean).apply()
+    }
+
+    fun peek(context: Context): String? =
+        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString(KEY_PENDING_INVITE, null)
+            ?.takeIf { SystemLink.isValidP2pToken(it) }
+
+    fun consume(context: Context): String? {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val value = prefs.getString(KEY_PENDING_INVITE, null)?.takeIf { SystemLink.isValidP2pToken(it) }
+        if (value != null) prefs.edit().remove(KEY_PENDING_INVITE).apply()
+        return value
+    }
 }

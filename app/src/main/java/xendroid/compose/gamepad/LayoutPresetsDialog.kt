@@ -157,9 +157,9 @@ fun LayoutPresetsPanel(
                 }, kind = XdButtonKind.PRIMARY)
             }) {
             Text(if (diff != null) stringResource(if (landscape) R.string.lp_diff_landscape else R.string.lp_diff_portrait, diffText(diff))
-                else stringResource(if (landscape) R.string.lp_no_landscape else R.string.lp_no_portrait), style = XdText.body, color = c.fg)
+                else stringResource(if (landscape) R.string.lp_no_landscape else R.string.lp_no_portrait), style = XdText.body, color = Xd.colors.fg)
             (if (landscape) preset.portrait else preset.landscape)?.let {
-                Text(stringResource(if (landscape) R.string.lp_other_portrait else R.string.lp_other_landscape), style = XdText.body, color = c.fg2)
+                Text(stringResource(if (landscape) R.string.lp_other_portrait else R.string.lp_other_landscape), style = XdText.body, color = Xd.colors.fg2)
             }
         }
     }
@@ -191,6 +191,8 @@ private fun diffText(diff: LayoutPresets.Diff): String {
         diff.resized.takeIf { it > 0 }?.let { pluralStringResource(R.plurals.lp_diff_resized, it, it) },
         diff.shown.takeIf { it > 0 }?.let { pluralStringResource(R.plurals.lp_diff_shown, it, it) },
         diff.hidden.takeIf { it > 0 }?.let { pluralStringResource(R.plurals.lp_diff_hidden, it, it) },
+        diff.macrosChanged.takeIf { it > 0 }?.let { pluralStringResource(R.plurals.lp_diff_rebound, it, it) },
+        diff.faded.takeIf { it > 0 }?.let { pluralStringResource(R.plurals.lp_diff_faded, it, it) },
     )
     return if (parts.isEmpty()) stringResource(R.string.lp_diff_nothing) else stringResource(R.string.lp_diff_controls, parts.joinToString(", "))
 }

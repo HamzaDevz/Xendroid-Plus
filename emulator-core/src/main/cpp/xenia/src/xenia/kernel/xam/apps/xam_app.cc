@@ -30,8 +30,9 @@ namespace apps {
 
 XamApp::XamApp(KernelState* kernel_state) : App(kernel_state, 0xFE) {}
 
-X_HRESULT XamApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
-                                      uint32_t buffer_length) {
+X_HRESULT XamApp::ExecuteDispatchMessage(uint32_t message, uint32_t buffer_ptr,
+                                         uint32_t buffer_length,
+                                         uint32_t* extended_error) {
   // NOTE: buffer_length may be zero or valid.
   auto buffer = memory_->TranslateVirtual(buffer_ptr);
   switch (message) {
@@ -117,7 +118,8 @@ X_HRESULT XamApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
         return X_E_INVALIDARG;
       }
 
-      // Content packages are mounted from the HDD content store.
+      // Content packages are mounted from the content store of the HDD or of the
+      // Memory Unit.
       const bool is_content_package = target.starts_with("\\Device\\Content\\");
 
       // Only apply this check to XContent packages
@@ -130,7 +132,10 @@ X_HRESULT XamApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
               static_cast<uint32_t>(data->device_type_ptr.get()));
 
       if (is_content_package) {
-        *device_type_ptr = DeviceType::HDD;
+        *device_type_ptr =
+            kernel_state_->content_manager()->IsRootOnMemoryUnit(data->root_name)
+                ? DeviceType::MU
+                : DeviceType::HDD;
       } else {
         switch (kernel_state_->deployment_type_) {
           case XDeploymentType::kDownload:

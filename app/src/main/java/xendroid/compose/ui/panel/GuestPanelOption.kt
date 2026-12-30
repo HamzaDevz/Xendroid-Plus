@@ -37,6 +37,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import xendroid.compose.ui.design.statePlate
+import xendroid.compose.ui.design.xdRound
 
 /**
  * One option of the in-game panels (menu, guest dialogs, disc swap), in the redesign's look: a
@@ -65,7 +67,7 @@ fun GuestPanelOption(
     val source = remember { MutableInteractionSource() }
     val pressed by source.collectIsPressedAsState()
     val visualFocus = selected && highlightSelection
-    val shape = RoundedCornerShape(12.dp)
+    val shape = xdRound(12.dp)
     val checked = label.endsWith(" ✓")
     val text = label.removeSuffix(" ✓")
     val cut = if (splitValue) text.indexOf(": ").takeIf { it in 1..48 && '\n' !in text } else null
@@ -97,12 +99,13 @@ fun GuestPanelOption(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        if (icon != null) Icon(icon, null, Modifier.size(20.dp), tint = if (visualFocus) c.acc else if (danger) c.dangerText else c.fg3)
+        if (icon != null) Icon(icon, null, Modifier.size(20.dp), tint = if (visualFocus) c.accText else if (danger && !c.plates) c.dangerText else c.fg3)
         Column(Modifier.weight(1f)) {
             Text(
                 text = title,
                 style = if (subtle) XdText.labelSm else XdText.label,
-                color = when { danger -> c.dangerText; checked -> c.acc; subtle -> c.fg2; else -> c.fg },
+                modifier = if (danger) Modifier.statePlate(c, c.dangerTone) else Modifier,
+                color = when { danger -> c.dangerTone.word; checked -> c.accText; subtle -> c.fg2; else -> c.fg },
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -110,7 +113,7 @@ fun GuestPanelOption(
         }
         if (value != null) Text(value, style = XdText.labelSm, color = if (visualFocus) c.fg else c.fg2, maxLines = 2,
             overflow = TextOverflow.Ellipsis, textAlign = TextAlign.End, modifier = Modifier.widthIn(max = 210.dp))
-        if (checked) Icon(XdIcons.check, null, Modifier.size(18.dp), tint = c.acc)
+        if (checked) Icon(XdIcons.check, null, Modifier.size(18.dp), tint = c.accText)
     }
 }
 

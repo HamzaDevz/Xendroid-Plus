@@ -248,6 +248,13 @@ fun setFpsLimit(value: Int) {
 fun fpsLimit(): Int {
     return if (booted) core.get_framerate_limit() else 60
 }
+
+fun setSmart30FpsLock(enabled: Boolean) {
+    if (booted) core.set_smart_30fps_lock(enabled)
+}
+
+fun smart30FpsLock(): Boolean =
+    if (booted) core.get_smart_30fps_lock() else false
 /** FPS limit. */
 /** A pending guest text prompt, or null. Holds a dispatch thread until [keyboardSubmit]
  * answers, so every shown panel must be answered. */
@@ -275,6 +282,10 @@ fun fpsLimit(): Int {
     fun messageBoxCancelAll() {
         if (booted) core.msgbox_cancel_all()
     }
+
+    /** The oldest notice of the core not taken yet, or null. Nobody waits for it. */
+    fun takeNotification(): Emulator.GuestNotification? =
+        if (booted) core.notification_take() else null
 
     /** Blocks a guest thread until [discSubmit] answers it. */
     fun discRequest(): Emulator.DiscSwapRequest? =
@@ -335,6 +346,76 @@ fun fpsLimit(): Int {
     fun restoreStateFromFile(path: String): Boolean = restoreState(path).isOk
     fun undoLastStateRestore(): Boolean = undoRestore().isOk
     fun readSaveStateMetadata(path: String): Emulator.XsavInfo? = readSaveMetadata(path)
+
+    // ---- P2P ICE / STUN / UPnP & Netplay status wrappers ----
+
+    /** Runs STUN NAT probe (works pre-boot after `EmulatorRuntime.ensureLoaded()`; call off main thread). */
+    fun probeNat(): String? = EmulatorRuntime.emulator?.p2p_nat_probe()
+
+    /** Creates an `XDP2O:...` host ICE offer invite for the next peer slot (`10.251.0.2..254`). */
+    fun createPeerOffer(): String? = if (booted) core.p2p_create_peer_offer()?.takeIf { it.isNotBlank() } else null
+
+    /** Accepts a host's `XDP2O:...` offer and returns an `XDP2A:...` answer invite. */
+    fun acceptPeerOffer(offerInvite: String): String? =
+        if (booted) core.p2p_accept_peer_offer(offerInvite)?.takeIf { it.isNotBlank() } else null
+
+    /** Applies a remote peer's `XDP2A:...` answer invite on the host. */
+    fun applyRemoteSignal(answerInvite: String): Boolean =
+        booted && core.p2p_apply_remote_signal(answerInvite)
+
+    /** Removes a connected P2P peer by virtual IP (`10.251.0.x`) or `"*"` to reset. */
+    fun removeP2pPeer(peerVirtualIp: String): Boolean =
+        booted && core.p2p_remove_peer(peerVirtualIp)
+
+    /** Live P2P peer/ICE status JSON from native `P2pManager::GetStatusJson()`. */
+    fun p2pStatusJson(): String? = if (booted) core.p2p_status_json() else null
+
+    /** Live Xbox Live / Netplay status JSON from native `XLiveAPI::GetStatusJson()`. */
+    fun netplayStatusJson(): String? = if (booted) core.netplay_status_json() else null
+
+    // ---- Live Patches & Cheats + Live Network Mode JNI wrappers (v0.6.0) ----
+
+    /** Raw JSON catalog of matched live patches/cheats for the active title. */
+    fun listLivePatchesJson(): String? = if (booted) core.nativeListLivePatches() else null
+
+    /** Applies or reverts [patchId] transactionally; returns structured [LivePatchStatus]. */
+    fun setLivePatchEnabled(
+        patchId: String,
+        enabled: Boolean,
+        persistToFile: Boolean = false,
+    ): LivePatchStatus {
+        if (!booted) return LivePatchStatus.NOT_READY
+        if (patchId.isBlank()) return LivePatchStatus.INVALID_INPUT
+        return LivePatchStatus.fromCode(core.nativeSetLivePatchEnabled(patchId, enabled, persistToFile))
+    }
+
+    /** Reverts every active cheat patch in memory; returns count reverted (or < 0 when not ready). */
+    fun disableAllLiveCheats(): Int = if (booted) core.nativeDisableAllLiveCheats() else Emulator.LIVE_PATCH_NOT_READY
+
+    /** Imports and merges a `.patch.toml` string into the live catalog for the active title. */
+    fun importLivePatch(fileName: String, tomlContent: String): Int =
+        if (booted) core.nativeImportLivePatch(fileName, tomlContent) else Emulator.LIVE_PATCH_NOT_READY
+}
+
+/** Structured Live Patch operation result mirroring native `xe::patcher::LivePatchStatus`. */
+enum class LivePatchStatus(val code: Int) {
+    OK_LIVE(Emulator.LIVE_PATCH_OK_LIVE),
+    OK_NEXT_BOOT(Emulator.LIVE_PATCH_OK_NEXT_BOOT),
+    NOT_READY(Emulator.LIVE_PATCH_NOT_READY),
+    NOT_FOUND(Emulator.LIVE_PATCH_NOT_FOUND),
+    BLOCKED_LIVE(Emulator.LIVE_PATCH_BLOCKED_LIVE),
+    BLOCKED_P2P(Emulator.LIVE_PATCH_BLOCKED_P2P),
+    CONFLICT(Emulator.LIVE_PATCH_CONFLICT),
+    REQUIRES_RESTART(Emulator.LIVE_PATCH_REQUIRES_RESTART),
+    IO_ERROR(Emulator.LIVE_PATCH_IO_ERROR),
+    INVALID_INPUT(Emulator.LIVE_PATCH_INVALID_INPUT);
+
+    val isSuccess: Boolean get() = this == OK_LIVE || this == OK_NEXT_BOOT
+
+    companion object {
+        fun fromCode(code: Int): LivePatchStatus =
+            entries.firstOrNull { it.code == code } ?: IO_ERROR
+    }
 }
 
 /** Structured XSAV v3 operation result mirroring native `xe::Emulator::XsavOpStatus` (`0..8`). */

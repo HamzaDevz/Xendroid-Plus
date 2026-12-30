@@ -10,12 +10,14 @@
 #include <atomic>
 #include <charconv>
 #include <functional>
+#include <mutex>
 
 #include "xenia/base/cvar.h"
 #include "xenia/base/logging.h"
 #include "xenia/kernel/info/file.h"
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/util/shim_utils.h"
+#include "xenia/kernel/xboxkrnl/xboxkrnl_io_helpers.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_ob.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_private.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_threading.h"
@@ -100,6 +102,11 @@ static bool CompletesAsync(XFile* file, uint32_t length, uint64_t byte_offset,
   return is_write ? byte_offset + length <= file_size : byte_offset < file_size;
 }
 
+// Held by a completion from its status block write to its last signal and by a
+// new request while it clears its event and the file's wait state. A late set
+// would otherwise end the wait of a request issued after the status write.
+static std::mutex completion_signal_lock;
+
 // Runs |transfer|, which returns a status and fills in the bytes moved, then
 // reports the completion. A request that pends runs on an I/O worker.
 static X_STATUS SubmitRequest(const object_ref<XFile>& file,
@@ -125,11 +132,14 @@ static X_STATUS SubmitRequest(const object_ref<XFile>& file,
     pends = false;
     scheduler->NoteFileRequest(GuestScheduler::FileRequestEvent::kApcInline);
   }
-  // Cleared at issue, so a wait cannot return on an earlier completion.
-  if (ev) {
-    ev->Reset();
+  {
+    std::lock_guard<std::mutex> lock(completion_signal_lock);
+    // Cleared at issue, so a wait cannot return on an earlier completion.
+    if (ev) {
+      ev->Reset();
+    }
+    file->ResetWaitState();
   }
-  file->ResetWaitState();
   // The file by plain pointer: a pending request is queued on the file itself,
   // and a reference there would keep the file alive through a shutdown that
   // drops the queue's worker call. Whoever runs the request holds one.
@@ -146,16 +156,20 @@ static X_STATUS SubmitRequest(const object_ref<XFile>& file,
     if (!posted && XFAILED(status)) {
       return status;
     }
-    if (status_block) {
-      WriteIoStatus(status_block, status, bytes);
+    {
+      std::lock_guard<std::mutex> lock(completion_signal_lock);
+      if (status_block) {
+        WriteIoStatus(status_block, status, bytes);
+      }
+      file->NotifyCompletion(status, bytes, apc_context);
+      if (ev) {
+        ev->Set(KernelState::kIoDiskIncrement, false);
+      }
     }
+    // Outside the lock, as queuing an APC can yield the fiber or run DPCs.
     if (QueuesApc(apc_routine)) {
       thread->EnqueueApc(apc_routine & ~1u, apc_context, status_block_address,
                          0);
-    }
-    file->NotifyCompletion(status, bytes, apc_context);
-    if (ev) {
-      ev->Set(KernelState::kIoDiskIncrement, false);
     }
     return status;
   };
@@ -169,6 +183,15 @@ static X_STATUS SubmitRequest(const object_ref<XFile>& file,
     return X_STATUS_PENDING;
   }
   return complete(false, false);
+}
+
+// A submitted request leaves r0, r4 and r5 zero and r6 a nonzero request count.
+static void SetRequestRegisters(cpu::ppc::PPCContext* context) {
+  static std::atomic<uint32_t> request_count{0x10000};
+  context->r[0] = 0;
+  context->r[4] = 0;
+  context->r[5] = 0;
+  context->r[6] = ++request_count;
 }
 
 struct CreateOptions {
@@ -214,8 +237,7 @@ dword_result_t IoCreateFile_entry(lpdword_t handle_out, dword_t desired_access,
   vfs::Entry* root_entry = nullptr;
 
   const bool has_root_handle =
-      object_attrs->root_directory != 0xFFFFFFFD &&  // ObDosDevices
-      object_attrs->root_directory != 0;
+      io_helpers::IsRootDirectoryHandle(object_attrs->root_directory);
 
   // Compute path, possibly attrs relative.
   auto target_path = util::TranslateAnsiPath(kernel_memory(), object_name);
@@ -337,7 +359,8 @@ dword_result_t NtReadFile_entry(dword_t file_handle, dword_t event_handle,
                                 lpvoid_t apc_routine_ptr, lpvoid_t apc_context,
                                 pointer_t<X_IO_STATUS_BLOCK> io_status_block,
                                 lpvoid_t buffer, dword_t buffer_length,
-                                lpqword_t byte_offset_ptr) {
+                                lpqword_t byte_offset_ptr,
+                                const ppc_context_t& context) {
   X_STATUS result = X_STATUS_SUCCESS;
 
   auto ev = kernel_state()->object_table()->LookupObject<XEvent>(event_handle);
@@ -375,6 +398,7 @@ dword_result_t NtReadFile_entry(dword_t file_handle, dword_t event_handle,
           }
           return status;
         });
+    SetRequestRegisters(context);
   }
 
   return result;
@@ -430,7 +454,8 @@ dword_result_t NtWriteFile_entry(dword_t file_handle, dword_t event_handle,
                                  function_t apc_routine, lpvoid_t apc_context,
                                  pointer_t<X_IO_STATUS_BLOCK> io_status_block,
                                  lpvoid_t buffer, dword_t buffer_length,
-                                 lpqword_t byte_offset_ptr) {
+                                 lpqword_t byte_offset_ptr,
+                                 const ppc_context_t& context) {
   X_STATUS result = X_STATUS_SUCCESS;
 
   auto ev = kernel_state()->object_table()->LookupObject<XEvent>(event_handle);
@@ -470,6 +495,7 @@ dword_result_t NtWriteFile_entry(dword_t file_handle, dword_t event_handle,
           return status;
         },
         true);
+    SetRequestRegisters(context);
   }
 
   return result;
@@ -586,8 +612,7 @@ dword_result_t NtQueryFullAttributesFile_entry(
       util::TranslateAnsiStringPointer(kernel_memory(), obj_attribs->name_ptr);
 
   object_ref<XFile> root_file;
-  if (obj_attribs->root_directory != 0xFFFFFFFD &&  // ObDosDevices
-      obj_attribs->root_directory != 0) {
+  if (io_helpers::IsRootDirectoryHandle(obj_attribs->root_directory)) {
     root_file = kernel_state()->object_table()->LookupObject<XFile>(
         obj_attribs->root_directory);
     assert_not_null(root_file);

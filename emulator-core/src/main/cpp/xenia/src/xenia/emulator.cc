@@ -62,13 +62,17 @@
 #include "xenia/gpu/graphics_system.h"
 #include "xenia/hid/input_driver.h"
 #include "xenia/hid/input_system.h"
+#include "xenia/kernel/XLiveAPI.h"
 #include "xenia/kernel/guest_scheduler.h"
 #include "xenia/kernel/hle_census.h"
 #include "xenia/kernel/kernel_state.h"
+#include "xenia/kernel/net/nat_traversal.h"
 #include "xenia/kernel/title_id_utils.h"
 #include "xenia/kernel/user_module.h"
+#include "xenia/kernel/util/network_adapter_manager_android.h"
 #include "xenia/kernel/xam/achievement_manager.h"
 #include "xenia/kernel/xam/ui/disc_swap_ui.h"
+#include "xenia/kernel/xam/xam_loader_util.h"
 #include "xenia/kernel/xam/xam_module.h"
 #include "xenia/kernel/xam/xdbf/spa_info.h"
 #include "xenia/kernel/xbdm/xbdm_module.h"
@@ -117,6 +121,7 @@
 #elif XE_ARCH_ARM64
 #include "xenia/cpu/backend/a64/a64_backend.h"
 #include "xenia/cpu/backend/a64/a64_tracers.h"
+#include "xenia/cpu/backend/a64/spin_park_autotuner.h"
 #endif  // XE_ARCH
 
 DEFINE_double(time_scalar, 1.0,
@@ -404,7 +409,23 @@ void Emulator::Shutdown() {
   audio_system_.reset();
   audio_media_player_.reset();
 
+  if (xbox_live_api_) {
+    xbox_live_api_->Shutdown();
+  }
+  if (kernel_state_ && kernel_state_->xam_state()) {
+    kernel_state_->xam_state()->StopPeriodicMaintenance();
+  }
+  if (xbox_live_api_) {
+    xbox_live_api_->DeleteAllSessionsByMac();
+  }
+  if (kernel_state_ && kernel_state_->xam_state()) {
+    kernel_state_->xam_state()->OnTitleTerminated();
+  }
+  kernel::net::NatTraversalService::Instance().Shutdown();
+
   kernel_state_.reset();
+  network_adapter_manager_.reset();
+  xbox_live_api_.reset();
   kernel::ShutdownHleCensus();
   file_system_.reset();
   patcher_.reset();
@@ -413,6 +434,9 @@ void Emulator::Shutdown() {
   processor_.reset();
   export_resolver_.reset();
   memory_.reset();
+#if XE_ARCH_ARM64
+  cpu::backend::a64::ResetSpinParkAutoTuner();
+#endif
 
   ExceptionHandler::Uninstall(Emulator::ExceptionCallbackThunk, this);
 
@@ -459,6 +483,8 @@ X_STATUS Emulator::Setup(
   if (input_driver_factory) {
     input_driver_factory_ = input_driver_factory;
   }
+
+  kernel::net::NatTraversalService::Instance().PrepareForLaunch();
 
   // Initialize clock.
   // 360 uses a 50MHz clock.
@@ -549,6 +575,10 @@ X_STATUS Emulator::Setup(
   patcher_ = std::make_unique<xe::patcher::Patcher>(storage_root_ / "patches");
 
   XELOGI("{}: Initializing Kernel...", __func__);
+  network_adapter_manager_ =
+      std::make_unique<kernel::NetworkAdapterManager>();
+  network_adapter_manager_->Initialize();
+  xbox_live_api_ = std::make_unique<kernel::XLiveAPI>();
   // Shared kernel state.
   kernel_state_ = std::make_unique<xe::kernel::KernelState>(this);
 #define LOAD_KERNEL_MODULE(t) \
@@ -679,6 +709,9 @@ X_STATUS Emulator::TerminateTitle() {
   }
 
   StopJitProfileSession(true);
+#if XE_ARCH_ARM64
+  cpu::backend::a64::ResetSpinParkAutoTuner();
+#endif
   kernel_state_->TerminateTitle();
   title_id_ = std::nullopt;
   title_name_ = "";
@@ -1304,8 +1337,9 @@ X_STATUS Emulator::DataMigration(const uint64_t xuid) {
     migration_status_message.append(
         " For more information check xenia.log file.");
   }
-  new xe::ui::HostNotificationWindow(imgui_drawer_, "Migration Status",
-                                     migration_status_message, 0);
+  xe::ui::ShowHostNotification(
+      imgui_drawer_, xe::ui::HostNotificationMessage::kMigrationFinished,
+      "Migration Status", migration_status_message);
   return X_STATUS_SUCCESS;
 }
 
@@ -1991,6 +2025,11 @@ bool Emulator::SaveToStream(ByteStream* stream) {
         [this](ByteStream* s) { return kernel_state_->Save(s); });
   }
   if (ok) {
+    // A patch switched meanwhile would be saved half applied.
+    std::unique_lock<std::recursive_mutex> live_patch_lock;
+    if (patcher_) {
+      live_patch_lock = patcher_->live_controller().LockGuestMemory();
+    }
     ok = write_section(kXsavSecMemo,
                        [this](ByteStream* s) { return memory_->Save(s); });
   }
@@ -2144,6 +2183,12 @@ bool Emulator::RestoreFromStream(ByteStream* stream) {
     exit_wait_cv_.wait(lock, [this]() { return !in_main_wait_; });
   }
 
+  // Before the global lock, the order in which switching a patch takes them.
+  std::unique_lock<std::recursive_mutex> live_patch_lock;
+  if (patcher_) {
+    live_patch_lock = patcher_->live_controller().LockGuestMemory();
+  }
+
   auto lock = global_critical_region::AcquireDirect();
   kernel_state_->PrepareForRestore();
 
@@ -2182,10 +2227,30 @@ bool Emulator::RestoreFromStream(ByteStream* stream) {
       })) {
     ok = false;
   }
-  if (ok && !restore_section(4, "memory", [this](ByteStream* s) {
-        return memory_->Restore(s);
-      })) {
-    ok = false;
+  if (ok) {
+    // After the kernel section, which can unload and load modules. The switches
+    // are reconciled after a failure too, and before anything translates code
+    // from the restored memory, as RelocateRestoredJitStacks does.
+    if (patcher_) {
+      patcher_->live_controller().BeginMemoryRestore();
+    }
+    ok = restore_section(4, "memory", [this](ByteStream* s) {
+      return memory_->Restore(s);
+    });
+    if (patcher_) {
+      const patcher::MemoryRestoreResult patches =
+          patcher_->live_controller().FinishMemoryRestore(ok);
+      XELOGI(
+          "Emulator::RestoreFromStream: live patches: {} range(s) kept from "
+          "this session, {} reapplied, {} reverted, {} failed; {} patch(es) "
+          "switched off, {} on",
+          patches.session_ranges, patches.reapplied_ranges,
+          patches.reverted_ranges, patches.failed_writes, patches.switched_off,
+          patches.switched_on);
+    }
+  }
+  if (live_patch_lock.owns_lock()) {
+    live_patch_lock.unlock();
   }
   if (ok) {
     stream->set_offset(base_offset +
@@ -2314,8 +2379,8 @@ bool Emulator::RestoreFromMemory(bool capture_undo) {
   if (shutting_down_.load(std::memory_order_acquire)) {
     return false;
   }
-  std::vector<uint8_t> buf;
-  if (!xsav_slots_.CopyPrimary(buf)) {
+  const XsavMemorySlotStore::Snapshot snapshot = xsav_slots_.Primary();
+  if (!snapshot) {
     return false;
   }
   if (capture_undo) {
@@ -2328,7 +2393,7 @@ bool Emulator::RestoreFromMemory(bool capture_undo) {
       return XXH3_64bits(data, len);
     };
     const XsavOpStatus pre_status = PrevalidateXsavRestoreBuffer(
-        buf.data(), buf.size(), xxh3_hash, title_id_.has_value(),
+        snapshot->data(), snapshot->size(), xxh3_hash, title_id_.has_value(),
         title_id_.value_or(0u), xsav_session_cookie_);
     if (pre_status != XsavOpStatus::kOk) {
       last_xsav_op_status_ = pre_status;
@@ -2355,14 +2420,14 @@ bool Emulator::RestoreFromMemory(bool capture_undo) {
       return false;
     }
     SaveUndoSnapshot();
-    ByteStream stream(buf.data(), buf.size());
+    ByteStream stream(const_cast<uint8_t*>(snapshot->data()), snapshot->size());
     const bool restored = RestoreFromStream(&stream);
     if (restored && !was_paused) {
       Resume();
     }
     return restored;
   }
-  ByteStream stream(buf.data(), buf.size());
+  ByteStream stream(const_cast<uint8_t*>(snapshot->data()), snapshot->size());
   return RestoreFromStream(&stream);
 }
 
@@ -2373,11 +2438,11 @@ Emulator::XsavOpStatus Emulator::UndoLastRestoreWithStatus() {
   if (ready_status != XsavOpStatus::kOk) {
     return ready_status;
   }
-  std::vector<uint8_t> buf;
-  if (!xsav_slots_.CopyUndo(buf)) {
+  const XsavMemorySlotStore::Snapshot snapshot = xsav_slots_.Undo();
+  if (!snapshot) {
     return XsavOpStatus::kNotReady;
   }
-  ByteStream stream(buf.data(), buf.size());
+  ByteStream stream(const_cast<uint8_t*>(snapshot->data()), snapshot->size());
   if (!RestoreFromStream(&stream)) {
     return last_xsav_op_status_ != XsavOpStatus::kOk
                ? last_xsav_op_status_
@@ -3074,7 +3139,10 @@ void Emulator::RelaunchTitle(const std::string& host_path,
   if (xam_new) {
     auto& ld = xam_new->loader_data();
     ld.host_path =
-        host_path.empty() ? xe::path_to_utf8(command_line_) : host_path;
+        host_path.empty()
+            ? xe::path_to_utf8(last_launch_path_.empty() ? command_line_
+                                                         : last_launch_path_)
+            : host_path;
     ld.launch_flags = launch_flags;
     ld.launch_data = std::move(launch_data);
     ld.launch_data_present = !ld.launch_data.empty();
@@ -3084,14 +3152,14 @@ void Emulator::RelaunchTitle(const std::string& host_path,
   cvars::launch_module = launch_module;
 
 #if XE_PLATFORM_xendroid
-  // For the same-disc-new-module case (SCDA SC4_Offline.xex) the requested
-  // module name is folded into host_path's filename and launch_module arrives
-  // empty (xam_info.cc:322-326). Derive the basename so FindLaunchModule (run
-  // by LaunchPath -> the disc Launch* overload) can resolve the sibling off the
-  // re-mounted disc. Real-path mode re-opens the title from last_launch_path_
-  // (stashed by LaunchPath at boot), so this matches the boot flow.
-  if (cvars::launch_module.empty() && !host_path.empty()) {
-    cvars::launch_module = xe::path_to_utf8(xe::to_path(host_path).filename());
+  // Derive `cvars::launch_module` only for direct `.xex` targets (never from
+  // container filenames like `.iso` or `.zar`, which use `default.xex` unless
+  // an explicit module was supplied).
+  const std::string derived =
+      kernel::xam::DeriveRelaunchModuleFromHostPath(cvars::launch_module,
+                                                    host_path);
+  if (cvars::launch_module.empty() && !derived.empty()) {
+    cvars::launch_module = derived;
     XELOGI("RelaunchTitle: derived launch_module='{}' from host_path basename",
            cvars::launch_module);
   }
@@ -3333,6 +3401,21 @@ void Emulator::MountStandardDrives(uint32_t cache_title_id) {
         fs->RegisterSymbolicLink("DEVKIT:", "\\DEVKIT");
         fs->RegisterSymbolicLink("e:", "\\DEVKIT");
       }
+    }
+  }
+
+  if (!fs->ResolvePath("\\XSTORAGE")) {
+    const auto xstorage_root = storage_root_ / "xstorage";
+    std::error_code xstorage_ec;
+    std::filesystem::create_directories(xstorage_root, xstorage_ec);
+    auto xstorage_device = std::make_unique<xe::vfs::HostPathDevice>(
+        "\\XSTORAGE", xstorage_root, false);
+    if (!xstorage_device->Initialize()) {
+      XELOGW("Unable to scan XSTORAGE path: {}", xstorage_root.string());
+    } else if (!fs->RegisterDevice(std::move(xstorage_device))) {
+      XELOGW("Unable to register XSTORAGE device");
+    } else {
+      fs->RegisterSymbolicLink("XSTORAGE:", "\\XSTORAGE\\");
     }
   }
 }
@@ -3826,12 +3909,15 @@ bool Emulator::ExceptionCallback(Exception* ex) {
       "Xenia has now paused itself.\n\n"
       "{}",
       crash_msg);
-  // Display a dialog telling the user the guest has crashed.
+  // Display a dialog telling the user the guest has crashed. Not waited for: the
+  // UI thread may be waiting for this one, as for a plugin that crashes while
+  // the title launches.
   if (display_window_ && imgui_drawer_) {
-    display_window_->app_context().CallInUIThreadSynchronous([this,
-                                                              &crash_dlg]() {
-      xe::ui::ImGuiDialog::ShowMessageBox(imgui_drawer_, "Uh-oh!", crash_dlg);
-    });
+    display_window_->app_context().CallInUIThread(
+        [imgui_drawer = imgui_drawer_, crash_dlg = std::move(crash_dlg)]() {
+          xe::ui::ImGuiDialog::ShowMessageBox(imgui_drawer, "Uh-oh!",
+                                              crash_dlg);
+        });
   }
 
   // Parking only the faulted thread starves its dependents and reads as a
@@ -4293,6 +4379,11 @@ X_STATUS Emulator::CompleteLaunch(const std::filesystem::path& path,
   // Arm the .jprof JIT profile filter and warmup worker before resuming the
   // guest main thread so cold-boot resolutions are never missed.
   StartJitProfileSession(module.get());
+
+  if (kernel_state_) {
+    kernel_state_->GetXboxLiveAPI()->InitAsync();
+    kernel_state_->xam_state()->StartPeriodicMaintenance();
+  }
 
   // Resume the main thread now.
   // If the debugger has requested a suspend this will just decrement the

@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -549,70 +550,63 @@ inline bool IsColdStartRecreateablePath(std::string_view abs_path) {
 
 // Thread-safe in-memory XSAV slot store with a dedicated "Undo Last Load"
 // backup slot (PPSSPP-style foundation ready for future JNI binding).
-// Copies data out under mutex so callers never hold the store lock while
-// running Pause()/SaveToStream()/RestoreFromStream().
+// Hands out the snapshot itself: callers don't hold the store lock while running
+// Pause()/SaveToStream()/RestoreFromStream(), and restoring one doesn't take a
+// second copy of the console's memory (what azahar 1517dc2ce is after).
 class XsavMemorySlotStore {
  public:
+  // Null when there is none. Outlives the slot being replaced or cleared.
+  using Snapshot = std::shared_ptr<const std::vector<uint8_t>>;
+
   void StorePrimary(std::vector<uint8_t>&& data) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    primary_slot_ = std::move(data);
+    Store(primary_slot_, std::move(data));
   }
 
-  bool CopyPrimary(std::vector<uint8_t>& out) const {
+  Snapshot Primary() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (primary_slot_.empty()) {
-      out.clear();
-      return false;
-    }
-    out = primary_slot_;
-    return true;
+    return primary_slot_;
   }
 
-  bool HasPrimary() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return !primary_slot_.empty();
-  }
+  bool HasPrimary() const { return Primary() != nullptr; }
 
-  size_t PrimarySize() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return primary_slot_.size();
-  }
+  size_t PrimarySize() const { return SizeOf(Primary()); }
 
   void StoreUndo(std::vector<uint8_t>&& data) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    undo_slot_ = std::move(data);
+    Store(undo_slot_, std::move(data));
   }
 
-  bool CopyUndo(std::vector<uint8_t>& out) const {
+  Snapshot Undo() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (undo_slot_.empty()) {
-      out.clear();
-      return false;
-    }
-    out = undo_slot_;
-    return true;
+    return undo_slot_;
   }
 
-  bool HasUndo() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return !undo_slot_.empty();
-  }
+  bool HasUndo() const { return Undo() != nullptr; }
 
-  size_t UndoSize() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return undo_slot_.size();
-  }
+  size_t UndoSize() const { return SizeOf(Undo()); }
 
   void Clear() {
     std::lock_guard<std::mutex> lock(mutex_);
-    primary_slot_.clear();
-    undo_slot_.clear();
+    primary_slot_.reset();
+    undo_slot_.reset();
   }
 
  private:
+  void Store(Snapshot& slot, std::vector<uint8_t>&& data) {
+    Snapshot snapshot;
+    if (!data.empty()) {
+      snapshot = std::make_shared<const std::vector<uint8_t>>(std::move(data));
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    slot = std::move(snapshot);
+  }
+
+  static size_t SizeOf(const Snapshot& snapshot) {
+    return snapshot ? snapshot->size() : 0;
+  }
+
   mutable std::mutex mutex_;
-  std::vector<uint8_t> primary_slot_;
-  std::vector<uint8_t> undo_slot_;
+  Snapshot primary_slot_;
+  Snapshot undo_slot_;
 };
 
 // Structured XSAV operation status contract shared between xe::Emulator and
@@ -755,8 +749,10 @@ inline std::string FormatFiberCrashSymbolDetails(
 #include "xenia/base/delegate.h"
 #include "xenia/base/exception_handler.h"
 #include "xenia/base/threading.h"
+#include "xenia/kernel/XLiveAPI.h"
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/util/game_info_database.h"
+#include "xenia/kernel/util/network_adapter_manager_interface.h"
 #include "xenia/kernel/util/xlast.h"
 #include "xenia/memory.h"
 #include "xenia/patcher/patcher.h"
@@ -890,6 +886,12 @@ class Emulator {
   // The 'kernel', tracking all kernel objects and other state.
   // This is effectively the guest operating system.
   kernel::KernelState* kernel_state() const { return kernel_state_.get(); }
+
+  kernel::NetworkAdapterManagerInterface* GetNetworkAdapterManager() {
+    return network_adapter_manager_.get();
+  }
+
+  kernel::XLiveAPI* GetXboxLiveAPI() { return xbox_live_api_.get(); }
 
   patcher::Patcher* patcher() const { return patcher_.get(); }
 
@@ -1267,6 +1269,9 @@ class Emulator {
   std::unique_ptr<patcher::PluginLoader> plugin_loader_;
 
   std::unique_ptr<kernel::KernelState> kernel_state_;
+  std::unique_ptr<kernel::NetworkAdapterManagerInterface>
+      network_adapter_manager_;
+  std::unique_ptr<kernel::XLiveAPI> xbox_live_api_;
 
   kernel::object_ref<kernel::XThread> main_thread_;
   kernel::object_ref<kernel::XHostThread> plugin_loader_thread_;

@@ -31,9 +31,13 @@ import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.launch
 import xendroid.compose.core.EmulatorRuntime
 import xendroid.compose.core.FrontendLaunch
+import xendroid.compose.core.LaunchToken
+import xendroid.compose.core.LiveInviteHandoff
+import xendroid.compose.core.LiveP2pBridgeStore
 import xendroid.compose.ui.library.ACTION_LAUNCH_GAME
 import xendroid.compose.ui.library.EXTRA_GAME_URI
 import xendroid.compose.core.SessionLogs
+import xendroid.compose.core.SystemLink
 import xendroid.compose.saves.BackupSync
 import kotlinx.coroutines.Job
 import xendroid.compose.ui.AppNavHost
@@ -60,6 +64,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private var updateResult by mutableStateOf<UpdateResult?>(null)
+    private var pendingJoin by mutableStateOf<SystemLink.JoinInvite?>(null)
+    private var pendingDrivers by mutableStateOf(false)
     private var backupSyncJob: Job? = null
 
     // 15l: the UI scale chosen in Settings, followed as it changes (the listener is held here
@@ -82,7 +88,15 @@ class MainActivity : ComponentActivity() {
         AppLanguageStore.overrideFor(newBase)?.let { applyOverrideConfiguration(it) }
     }
 
+    /** What [xendroid.compose.gamepad.SonyPadLayout] learned of a pad lasts while the pad is connected. */
+    private val padListener = object : android.hardware.input.InputManager.InputDeviceListener {
+        override fun onInputDeviceAdded(deviceId: Int) = Unit
+        override fun onInputDeviceRemoved(deviceId: Int) = xendroid.compose.gamepad.SonyPadLayout.forgetDevice(deviceId)
+        override fun onInputDeviceChanged(deviceId: Int) = xendroid.compose.gamepad.SonyPadLayout.refreshDevice(deviceId)
+    }
+
     override fun onDestroy() {
+        getSystemService(android.hardware.input.InputManager::class.java)?.unregisterInputDeviceListener(padListener)
         UiScaleStore.prefs(this).unregisterOnSharedPreferenceChangeListener(uiScaleListener)
         super.onDestroy()
     }
@@ -101,17 +115,27 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /** Select is down (the Back that Android turns an unused Select into follows it). */
+    private var selectDown = false
+
     /** Compose's standard click/back keys for controller-driven frontend screens.
      * The emulator Activity keeps its separate guest/menu input routing. */
     // This is the public Activity/Window callback. AndroidX annotates its internal
     // implementation class RestrictTo, but overriding the platform callback is valid.
     @SuppressLint("RestrictedApi")
-    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+    override fun dispatchKeyEvent(rawEvent: KeyEvent): Boolean {
         // #76: who has played, before any screen takes the event (the controller test does).
-        if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 &&
-            event.keyCode != KeyEvent.KEYCODE_BACK) noteControllerUse(event)
+        if (rawEvent.action == KeyEvent.ACTION_DOWN && rawEvent.repeatCount == 0 &&
+            rawEvent.keyCode != KeyEvent.KEYCODE_BACK) noteControllerUse(rawEvent)
         // U05: the controller test sees controllers raw and alone.
-        if (xendroid.compose.gamepad.GamepadCapture.listener?.invoke(event) == true) return true
+        if (xendroid.compose.gamepad.GamepadCapture.listener?.invoke(rawEvent) == true) return true
+        // #281: the keys the game would get from a Sony pad on the generic layout.
+        val event = xendroid.compose.gamepad.SonyPadLayout.screenKeyEvent(rawEvent) ?: return true
+        // Select is bound to nothing in the Xbox 360 Experience. One no screen takes comes on as a Back from the pad (Android's fallback for
+        // it): dropped here, or Settings would go back to its sections and the Guide would open. B is turned into Back further down, not this.
+        if (event.keyCode == KeyEvent.KEYCODE_BUTTON_SELECT) selectDown = event.action == KeyEvent.ACTION_DOWN
+        if (event.keyCode == KeyEvent.KEYCODE_BACK && event.isFromSource(android.view.InputDevice.SOURCE_GAMEPAD) &&
+            ((event.flags and KeyEvent.FLAG_FALLBACK) != 0 || selectDown) && xendroid.compose.ui.x360.X360PadKeys.selectIsNothing) return true
         // U04: A clicks and B goes back, or the other way round when the user swapped them.
         val code = xendroid.compose.gamepad.MenuButtons.frontendKey(event.keyCode,
             xendroid.compose.gamepad.MenuButtonPrefs.swapConfirm(this))
@@ -122,18 +146,24 @@ class MainActivity : ComponentActivity() {
         // A controller's Back: its B (A when swapped) turned into one, or a pad's own Back key.
         val padBack = translated.keyCode == KeyEvent.KEYCODE_BACK &&
             (code != null || event.isFromSource(android.view.InputDevice.SOURCE_GAMEPAD))
-        if (!padBack) return super.dispatchKeyEvent(translated)
-        exitGuard.arm(if (event.keyCode == KeyEvent.KEYCODE_BUTTON_A) "A" else "B")
+        // The dashboard tells B from the device's own Back key by this, for as long as the key is being dispatched.
+        PadBack.fromButton = translated.keyCode == KeyEvent.KEYCODE_BACK && code != null
         try {
-            return super.dispatchKeyEvent(translated)
+            if (!padBack) return super.dispatchKeyEvent(translated)
+            exitGuard.arm(if (event.keyCode == KeyEvent.KEYCODE_BUTTON_A) "A" else "B")
+            try {
+                return super.dispatchKeyEvent(translated)
+            } finally {
+                exitGuard.disarm()
+            }
         } finally {
-            exitGuard.disarm()
+            PadBack.fromButton = false
         }
     }
 
     override fun dispatchGenericMotionEvent(event: android.view.MotionEvent): Boolean {
         if (event.source and android.view.InputDevice.SOURCE_JOYSTICK == android.view.InputDevice.SOURCE_JOYSTICK) {
-            val axes = xendroid.compose.gamepad.AnalogTriggers.readPadAxes(event)
+            val axes = xendroid.compose.gamepad.SonyPadLayout.readPadAxes(event)
             val plays = xendroid.compose.gamepad.PadPlay.plays(
                 axes.lx, axes.ly, axes.rx, axes.ry, axes.lt, axes.rt, axes.hatX, axes.hatY)
             if (plays) noteControllerUse(event)
@@ -152,7 +182,51 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        setIntent(intent)
         relaunchIfAsked(intent)
+        handleJoinIntent(intent)
+        handleOpenDrivers(intent)
+    }
+
+    private fun handleJoinIntent(request: Intent?): Boolean {
+        val rawUri = request?.dataString ?: return false
+        val parsed = SystemLink.parseJoinUri(rawUri) ?: return false
+        val token = when (parsed) {
+            is SystemLink.JoinInvite.P2pAnswer -> parsed.invite
+            is SystemLink.JoinInvite.P2pOffer -> parsed.invite
+            else -> null
+        }
+        // A token goes straight to the running game only when it is not meant for another title.
+        if (token != null && LiveInviteHandoff.forwardsSilently(
+                parsed,
+                LiveP2pBridgeStore.readRunning(this),
+                LiveP2pBridgeStore.isEmuRunning(this),
+            )
+        ) {
+            runCatching {
+                startActivity(
+                    Intent(this, EmulatorHostActivity::class.java).apply {
+                        action = EmulatorHostActivity.ACTION_APPLY_P2P_SIGNAL
+                        putExtra(EmulatorHostActivity.EXTRA_P2P_SIGNAL, token)
+                        putExtra(EmulatorHostActivity.EXTRA_LAUNCH_TOKEN, LaunchToken.get(filesDir))
+                        addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                    }
+                )
+                toast.show(getString(R.string.mp_deeplink_forwarded))
+            }.onFailure {
+                Log.w("MainActivity", "Forwarding deep-link P2P signal failed", it)
+                pendingJoin = parsed
+            }
+            return true
+        }
+        pendingJoin = parsed
+        return true
+    }
+
+    /** The game process found no Turnip to start a game with: the player picks one in Drivers. */
+    private fun handleOpenDrivers(request: Intent?) {
+        if (request?.getBooleanExtra(EmulatorHostActivity.EXTRA_OPEN_DRIVERS, false) == true &&
+            referrer?.host == packageName) pendingDrivers = true
     }
 
     /** 15e: "Try again" from the game process: the same game, discs and loading picture, in a new
@@ -182,6 +256,8 @@ class MainActivity : ComponentActivity() {
         // First, under every Back the screens add; without an owner, so it is never re-added
         // above them when the activity starts again.
         onBackPressedDispatcher.addCallback(exitGuard)
+        getSystemService(android.hardware.input.InputManager::class.java)
+            ?.registerInputDeviceListener(padListener, android.os.Handler(android.os.Looper.getMainLooper()))
 
         // Same intent shape as the in-app launch, which routes through the
         // manifest filter into the host's own task. Finishing here instead
@@ -191,7 +267,8 @@ class MainActivity : ComponentActivity() {
         // 15e: a "Try again" from the game process carries the game too, but waits for the old
         // :emu to end (relaunchIfAsked below), so it is not a hand-off.
         val relaunch = intent?.action == EmulatorHostActivity.ACTION_RELAUNCH_GAME
-        val frontendGame = if (relaunch) null else FrontendLaunch.resolveForHandOff(this, intent)
+        val joinLink = SystemLink.parseJoinUri(intent?.dataString) != null
+        val frontendGame = if (relaunch || joinLink) null else FrontendLaunch.resolveForHandOff(this, intent)
         if (frontendGame != null) {
             startActivity(
                 Intent(ACTION_LAUNCH_GAME).apply {
@@ -223,7 +300,10 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        if (savedInstanceState == null) relaunchIfAsked(intent)
+        if (savedInstanceState == null) {
+            relaunchIfAsked(intent)
+            handleJoinIntent(intent)
+        }
 
         AppLanguageStore.moveToSystem(this)
         uiScale = UiScaleStore.read(this)
@@ -236,6 +316,8 @@ class MainActivity : ComponentActivity() {
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
         )
+        // The Xbox 360 Experience restyles every screen; the dashboard's own switch keeps it current.
+        xendroid.compose.ui.design.XdSkin.x360 = xendroid.compose.ui.x360.X360ExperienceStore.enabled(this)
 
        setContent {
             // Controller mode follows a controller connecting and disconnecting (Automatic).
@@ -244,7 +326,13 @@ class MainActivity : ComponentActivity() {
             xendroidTheme(scale = uiScale, mode = mode) {
 
                 Box(Modifier.fillMaxSize()) {
-                    AppNavHost(container)
+                    AppNavHost(
+                        container = container,
+                        pendingJoin = pendingJoin,
+                        onPendingJoinConsumed = { pendingJoin = null },
+                        openDrivers = pendingDrivers,
+                        onOpenDriversConsumed = { pendingDrivers = false },
+                    )
                     XdToastHost(toast, Modifier.align(Alignment.BottomCenter))
                 }
 
@@ -285,4 +373,14 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+}
+
+/**
+ * Whether the Back key being dispatched is a controller's B (A when the buttons are swapped) turned into Back by
+ * [MainActivity.dispatchKeyEvent], and not a key of the device's own. The dashboard opens the Guide with the device's
+ * own Back key, as a game's menu opens with it, and keeps B for going back; this is how it tells the two apart.
+ */
+object PadBack {
+    @Volatile
+    var fromButton = false
 }

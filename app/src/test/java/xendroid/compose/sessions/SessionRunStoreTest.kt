@@ -96,6 +96,25 @@ class SessionRunStoreTest {
         assertEquals(plain.runId, finalized.getValue(300).runId)
     }
 
+    @Test fun aGpuLossReportNamesTheCauseWhenThePlatformCannot() {
+        val report = File(folder.root, "gpu_device_lost_report.txt")
+        val store = SessionRunStore(File(folder.root, "runs"), clock = { now }, gpuReport = { report })
+        val earlier = store.begin("library", "/a.iso", "v", pid = 100)
+        now += 10_000
+        val lost = store.begin("library", "/b.iso", "v", pid = 200)
+        report.writeText("context=submit-failure")
+        report.setLastModified(now + 1_000)
+        now += 60_000
+        // Android 10: no exit reason at all.
+        val finalized = store.reconcile { ProcessFate(alive = false) }.associateBy { it.runId }
+        assertEquals(RunState.INTERRUPTED, finalized.getValue(earlier.runId).state)
+        assertEquals(RunState.FAILED, finalized.getValue(lost.runId).state)
+        assertEquals(GpuLossReport.REASON, finalized.getValue(lost.runId).endReason)
+        // The same file says nothing about a later run.
+        val later = store.begin("library", "/c.iso", "v", pid = 300)
+        assertEquals(RunState.INTERRUPTED, store.reconcile { ProcessFate(alive = false) }.single { it.runId == later.runId }.state)
+    }
+
     @Test fun fatalReportsArePrunedWithTheirRun() {
         val store = SessionRunStore(folder.root, clock = { now++ }, maxRecords = 1)
         val first = store.begin("library", "/a.iso", "v", pid = 1).runId
@@ -244,10 +263,13 @@ class SessionRunStoreTest {
     }
 
     @Test fun playTimeIsFormattedForTheLibrary() {
+        assertEquals("0 min", formatPlayTime(0))
+        assertEquals("<1 min", formatPlayTime(1))
         assertEquals("<1 min", formatPlayTime(59_999))
+        assertEquals("1 min", formatPlayTime(60_000))
         assertEquals("42 min", formatPlayTime(42 * 60_000L + 5))
         assertEquals("3 h 05 min", formatPlayTime((3 * 60 + 5) * 60_000L))
-        assertEquals("<1 min", formatPlayTime(-5))
+        assertEquals("0 min", formatPlayTime(-5))
     }
 
     @Test fun recentSortPutsTheLastPlayedFirstAndKeepsTheRestByName() {

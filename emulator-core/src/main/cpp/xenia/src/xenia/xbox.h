@@ -54,6 +54,8 @@ typedef uint32_t X_STATUS;
 #define X_STATUS_INVALID_DEVICE_REQUEST                 ((X_STATUS)0xC0000010L)
 #define X_STATUS_END_OF_FILE                            ((X_STATUS)0xC0000011L)
 #define X_STATUS_NO_MEMORY                              ((X_STATUS)0xC0000017L)
+#define X_STATUS_CONFLICTING_ADDRESSES                  ((X_STATUS)0xC0000018L)
+#define X_STATUS_UNABLE_TO_FREE_VM                      ((X_STATUS)0xC000001AL)
 #define X_STATUS_ALREADY_COMMITTED                      ((X_STATUS)0xC0000021L)
 #define X_STATUS_ACCESS_DENIED                          ((X_STATUS)0xC0000022L)
 #define X_STATUS_BUFFER_TOO_SMALL                       ((X_STATUS)0xC0000023L)
@@ -71,6 +73,7 @@ typedef uint32_t X_STATUS;
 #define X_STATUS_INVALID_IMAGE_FORMAT                   ((X_STATUS)0xC000007BL)
 #define X_STATUS_DISK_FULL                              ((X_STATUS)0xC000007FL)
 #define X_STATUS_INSUFFICIENT_RESOURCES                 ((X_STATUS)0xC000009AL)
+#define X_STATUS_FREE_VM_NOT_AT_BASE                    ((X_STATUS)0xC000009FL)
 #define X_STATUS_MEMORY_NOT_ALLOCATED                   ((X_STATUS)0xC00000A0L)
 #define X_STATUS_FILE_IS_A_DIRECTORY                    ((X_STATUS)0xC00000BAL)
 #define X_STATUS_NOT_SUPPORTED                          ((X_STATUS)0xC00000BBL)
@@ -131,7 +134,12 @@ typedef uint32_t X_HRESULT;
                                   : (static_cast<X_HRESULT>(((x) & 0xFFFF) | (X_FACILITY_WIN32 << 16) | \
                                     0x80000000L)))
 
+#define X_HRESULT_FACILITY(hr)                  (((hr) >> 16) & 0x1FFF)
+#define X_WIN32_FROM_HRESULT(hr)                (X_HRESULT_FACILITY(hr) == X_FACILITY_WIN32 ? ((hr) & 0xFFFF) : (hr))
+
 #define X_E_FALSE                               static_cast<X_HRESULT>(0x80000000L)
+#define X_S_FALSE                               static_cast<X_HRESULT>(0x00000001L)
+#define X_E_PENDING                             static_cast<X_HRESULT>(0x8000000AL)
 #define X_E_SUCCESS                             X_HRESULT_FROM_WIN32(X_ERROR_SUCCESS)
 #define X_E_ACCESS_DENIED                       X_HRESULT_FROM_WIN32(X_ERROR_ACCESS_DENIED)
 #define X_E_NOT_IMPLEMENTED                     static_cast<X_HRESULT>(0x80004001L)
@@ -139,6 +147,7 @@ typedef uint32_t X_HRESULT;
 #define X_E_NO_MORE_FILES                       X_HRESULT_FROM_WIN32(X_ERROR_NO_MORE_FILES)
 #define X_E_NOT_SUPPORTED                       X_HRESULT_FROM_WIN32(X_ERROR_NOT_SUPPORTED)
 #define X_E_INVALIDARG                          X_HRESULT_FROM_WIN32(X_ERROR_INVALID_PARAMETER)
+#define X_E_INSUFFICIENT_BUFFER                 X_HRESULT_FROM_WIN32(X_ERROR_INSUFFICIENT_BUFFER)
 #define X_E_DEVICE_NOT_CONNECTED                X_HRESULT_FROM_WIN32(X_ERROR_DEVICE_NOT_CONNECTED)
 #define X_E_NOTFOUND                            X_HRESULT_FROM_WIN32(X_ERROR_NOT_FOUND)
 #define X_E_NO_SUCH_USER                        X_HRESULT_FROM_WIN32(X_ERROR_NO_SUCH_USER)

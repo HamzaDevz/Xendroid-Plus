@@ -47,6 +47,8 @@ import xendroid.compose.ui.design.XdText
 import xendroid.compose.ui.design.part
 import xendroid.compose.ui.design.verticalScrollFade
 import kotlin.math.roundToInt
+import xendroid.compose.ui.design.xdRound
+import xendroid.compose.ui.design.xdRoundCorners
 
 private val legacyFpsSteps = listOf(30, 45, 60, 90, 120)
 
@@ -67,7 +69,7 @@ fun GuestSidePanel(
     val pendingFullscreenStretch = remember { mutableStateOf<Boolean?>(null) }
     val showExitDialog = remember { mutableStateOf(false) }
     val scrollState = rememberScrollState()
-    val drawerShape = RoundedCornerShape(topEnd = 22.dp, bottomEnd = 22.dp)
+    val drawerShape = xdRoundCorners(topEnd = 22.dp, bottomEnd = 22.dp)
 
     BackHandler(enabled = drawerState.isOpen) {
         scope.launch { drawerState.close() }
@@ -130,7 +132,7 @@ fun GuestSidePanel(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text(stringResource(R.string.menu_t_fps), style = XdText.label, color = c.fg)
-                            Text("$fpsLimit FPS", style = XdText.monoNum, color = c.acc)
+                            Text("$fpsLimit FPS", style = XdText.monoNum, color = c.accText)
                         }
                         Slider(
                             value = legacyFpsSteps.indexOf(fpsLimit).let { if (it >= 0) it.toFloat() else 2f },

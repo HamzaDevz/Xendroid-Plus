@@ -51,6 +51,7 @@ import xendroid.compose.ui.design.XdIcons
 import xendroid.compose.ui.design.XdNote
 import xendroid.compose.ui.design.XdSingleScreen
 import xendroid.compose.ui.design.XdText
+import xendroid.compose.ui.design.statePlate
 
 /**
  * L03, lote 6: the folders the library looks in, as a screen: how many games each holds, which
@@ -91,15 +92,16 @@ fun GameFoldersScreen(
         onBack = onBack,
         headIcon = XdIcons.folder,
         actions = { XdButton(stringResource(R.string.folders_add), onAdd, kind = XdButtonKind.PRIMARY, size = XdButtonSize.SM, icon = XdIcons.plus) },
+        // The count and "look again": on the white left side in the Xbox 360 Experience.
+        side = {
+            Text(stringResource(R.string.xd_fd_summary, gamesText(games.size), pluralStringResource(R.plurals.xd_fd_folders, folders.size, folders.size))
+                .replaceFirstChar { it.uppercase() }, style = XdText.bodySm, color = Xd.colors.fg2)
+            XdButton(stringResource(if (scanning) R.string.xd_fd_scanning else R.string.xd_cm_look_again), onRescan,
+                kind = XdButtonKind.GHOST, size = XdButtonSize.SM, icon = XdIcons.refresh, enabled = !scanning)
+        },
     ) {
+        val c = Xd.colors
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                val total = games.size
-                Text(stringResource(R.string.xd_fd_summary, gamesText(total), pluralStringResource(R.plurals.xd_fd_folders, folders.size, folders.size))
-                    .replaceFirstChar { it.uppercase() }, style = XdText.note, color = c.fg3, modifier = Modifier.weight(1f))
-                XdButton(stringResource(if (scanning) R.string.xd_fd_scanning else R.string.xd_cm_look_again), onRescan,
-                    kind = XdButtonKind.GHOST, size = XdButtonSize.SM, icon = XdIcons.refresh, enabled = !scanning)
-            }
             if (folders.isEmpty()) XdEmpty(stringResource(R.string.folders_none)) {
                 XdButton(stringResource(R.string.folders_add), onAdd, kind = XdButtonKind.PRIMARY, size = XdButtonSize.SM, icon = XdIcons.plus)
             }
@@ -147,7 +149,8 @@ private fun FolderRow(
     }
     Row(Modifier.fillMaxWidth().padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        Icon(XdIcons.folder, null, Modifier.size(24.dp), tint = if (away) c.warn else c.fg3)
+        Icon(XdIcons.folder, null, (if (away) Modifier.statePlate(c, c.warnTone) else Modifier).size(24.dp),
+            tint = if (away) c.warnTone.word else c.fg3)
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text(displayPath(path), style = XdText.label, color = if (away) c.fg2 else c.fg)
             if (install || away) FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -183,6 +186,21 @@ internal fun folderBrowserStartFor(oldPath: String): File? {
     return generateSequence(old) { it.parentFile }.firstOrNull { it.isDirectory && it.listFiles() != null }
 }
 
+/** The orphan cleanup result, shown once by whichever folder-removing screen is up. */
+@Composable
+fun OrphanCleanupNoticeToast(viewModel: GameLibraryViewModel) {
+    val context = LocalContext.current
+    val toast = LocalXdToast.current
+    val notice by viewModel.orphanCleanupNotice.collectAsStateWithLifecycle()
+    LaunchedEffect(notice?.id) {
+        val shown = notice ?: return@LaunchedEffect
+        if (!viewModel.consumeOrphanCleanupNotice(shown.id)) return@LaunchedEffect
+        val size = android.text.format.Formatter.formatShortFileSize(context, shown.report.reclaimedBytes)
+        val count = maxOf(shown.report.totalRemovedFiles, shown.report.removedMetadataEntries)
+        toast.show(context.getString(R.string.xd_orphan_cleaned_toast, count, size))
+    }
+}
+
 /** Self-contained Game Folders destination shared by the library, Start menu, and Settings. */
 @Composable
 fun ManagedGameFoldersScreen(viewModel: GameLibraryViewModel, onBack: () -> Unit) {
@@ -195,8 +213,10 @@ fun ManagedGameFoldersScreen(viewModel: GameLibraryViewModel, onBack: () -> Unit
     val storageRoots = rememberStorageRoots()
     var adding by rememberSaveable { mutableStateOf(false) }
     var changing by rememberSaveable { mutableStateOf<String?>(null) }
+    val runWithStorageAccess = rememberStorageAccessRunner()
 
     LaunchedEffect(Unit) { viewModel.loadFolders() }
+    OrphanCleanupNoticeToast(viewModel)
 
     if (adding) {
         FolderBrowserScreen(
@@ -230,8 +250,7 @@ fun ManagedGameFoldersScreen(viewModel: GameLibraryViewModel, onBack: () -> Unit
     }
 
     val createStandard: (() -> Unit)? = if (!AllFilesAccess.isSupported) null else ({
-        if (!AllFilesAccess.isGranted()) AllFilesAccess.requestAccess(context)
-        else {
+        runWithStorageAccess {
             val gamesName = context.getString(R.string.xd_fd_std_games)
             val made = StandardFolders.create(Environment.getExternalStorageDirectory(), gamesName)
             if (made == null) toast.show(context.getString(R.string.xd_fd_std_failed))
@@ -250,12 +269,10 @@ fun ManagedGameFoldersScreen(viewModel: GameLibraryViewModel, onBack: () -> Unit
         games = (state as? LibraryUiState.Loaded)?.games.orEmpty(),
         scanning = scanProgress != null || isRefreshing,
         onAdd = {
-            if (AllFilesAccess.isGranted()) adding = true
-            else AllFilesAccess.requestAccess(context)
+            runWithStorageAccess { adding = true }
         },
         onChange = { folder ->
-            if (AllFilesAccess.isGranted()) changing = folder
-            else AllFilesAccess.requestAccess(context)
+            runWithStorageAccess { changing = folder }
         },
         onCreateStandard = createStandard,
         standardGames = remember {

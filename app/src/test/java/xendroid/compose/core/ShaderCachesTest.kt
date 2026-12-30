@@ -139,4 +139,91 @@ class ShaderCachesTest {
         assertFalse(lowerLocal.exists())
         assertFalse(lowerShare.exists())
     }
+
+    /** The files of vulkan_pipeline_binary follow the rules of the others of their game. */
+    @Test fun pipelineBinariesAreCountedTouchedTrimmedAndCleared() {
+        val cache = folder.newFolder("cache_pbin")
+        val names = listOf("pbin", "dbuf.pbin", "pbin.tmp", "rest.vk.bin")
+        val old = names.map { file(cache, "shaders/local/11111111.$it", 100).apply { setLastModified(1_000L) } }
+        val playing = names.map { file(cache, "shaders/local/22222222.$it", 100).apply { setLastModified(500L) } }
+        assertEquals(800L, ShaderCaches.measureAllCaches(cache).shadersBytes)
+
+        val trimmed = ShaderCaches.trimForLaunch(cache, "22222222", budgetBytes = 500L, nowMs = 9_000L)
+        assertEquals(ShaderCaches.Cleared(files = 4, bytes = 400, failed = 0), trimmed)
+        assertTrue(old.none { it.exists() })
+        assertTrue(playing.all { it.exists() && it.lastModified() == 9_000L })
+
+        val again = file(cache, "shaders/local/11111111.pbin", 300).apply { setLastModified(1_000L) }
+        assertEquals(
+            ShaderCaches.Cleared(files = 1, bytes = 300, failed = 0),
+            ShaderCaches.trimAllCachesToBudget(cache, budgetBytes = 500L, keepTitleId = "22222222"),
+        )
+        assertFalse(again.exists())
+        assertEquals(ShaderCaches.Cleared(files = 4, bytes = 400, failed = 0), ShaderCaches.clear(cache, "22222222"))
+        assertTrue(playing.none { it.exists() })
+    }
+
+    @Test fun measureAllCachesSumsShadersUtilityDriveAndModules() {
+        val storage = folder.newFolder("storage_measure")
+        val cache = File(storage, "cache")
+        file(cache, "shaders/shareable/11111111.xsh", 100)
+        file(cache, "shaders/local/11111111.vk.bin", 250)
+        file(cache, "11111111/\$cache\$/blob.bin", 600)
+        file(cache, "Headers/11111111.header", 40)
+        file(cache, "modules/ABCDEF01/code.bin", 300)
+        file(storage, "content/0000000000000000/11111111/save.dat", 999)
+        file(cache, "unrelated.txt", 123)
+
+        val usage = ShaderCaches.measureAllCaches(cache)
+        assertEquals(350L, usage.shadersBytes)
+        assertEquals(640L, usage.utilityDriveBytes)
+        assertEquals(300L, usage.modulesBytes)
+        assertEquals(1290L, usage.totalBytes)
+    }
+
+    @Test fun trimAllCachesToBudgetEvictsOldestUtilityDriveHeadersAndModulesKeepingActiveAndSaves() {
+        val storage = folder.newFolder("storage_trim_all")
+        val cache = File(storage, "cache")
+
+        val oldUtil = file(cache, "11111111/\$cache\$/data.bin", 500).apply { setLastModified(1_000L) }
+        val oldHeader = file(cache, "Headers/11111111.header", 50).apply { setLastModified(1_000L) }
+        val oldModule = file(cache, "modules/HASH_OLD/mod.bin", 300).apply { setLastModified(2_000L) }
+        val activeUtil = file(cache, "22222222/\$cache\$/data.bin", 400).apply { setLastModified(500L) }
+        val activeHeader = file(cache, "Headers/22222222.header", 40).apply { setLastModified(500L) }
+        val activeShader = file(cache, "shaders/local/22222222.vk.bin", 160).apply { setLastModified(500L) }
+        val recentModule = file(cache, "modules/HASH_NEW/mod.bin", 200).apply { setLastModified(4_000L) }
+        val saveFile = file(storage, "content/E000000000000001/11111111/00000001/save.bin", 1_000)
+
+        // Total = 1650 bytes; budget = 900 bytes -> evicts 11111111 utility+header (550) then HASH_OLD (300), leaving 800 <= 900.
+        val cleared = ShaderCaches.trimAllCachesToBudget(cache, budgetBytes = 900L, keepTitleId = "22222222")
+        assertEquals(ShaderCaches.Cleared(files = 3, bytes = 850L, failed = 0), cleared)
+        assertFalse(oldUtil.exists())
+        assertFalse(oldHeader.exists())
+        assertFalse(File(cache, "11111111").exists())
+        assertFalse(oldModule.exists())
+        assertFalse(File(cache, "modules/HASH_OLD").exists())
+
+        assertTrue(activeUtil.exists())
+        assertTrue(activeHeader.exists())
+        assertTrue(activeShader.exists())
+        assertTrue(recentModule.exists())
+        assertTrue(saveFile.exists())
+
+        // Unlimited budget (<= 0L) never evicts anything.
+        assertEquals(ShaderCaches.Cleared(0, 0, 0), ShaderCaches.trimAllCachesToBudget(cache, budgetBytes = 0L))
+        assertTrue(recentModule.exists())
+    }
+
+    @Test fun cacheBudgetStoreRoundTripsAllPresetsAndDefaultsOnInvalid() {
+        val dir = folder.newFolder("budget_store")
+        assertEquals(CacheBudgetPreset.GB_4, CacheBudgetStore.read(dir))
+
+        for (preset in CacheBudgetPreset.entries) {
+            CacheBudgetStore.write(dir, preset)
+            assertEquals(preset, CacheBudgetStore.read(dir))
+        }
+
+        File(dir, "cache_budget_mib.txt").writeText("corrupted")
+        assertEquals(CacheBudgetPreset.GB_4, CacheBudgetStore.read(dir))
+    }
 }

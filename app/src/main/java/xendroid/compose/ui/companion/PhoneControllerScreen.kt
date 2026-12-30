@@ -77,6 +77,7 @@ import xendroid.compose.ui.design.XdSingleScreen
 import xendroid.compose.ui.design.XdText
 import xendroid.compose.ui.design.controllerLeaves
 import xendroid.compose.ui.rumbleLabel
+import xendroid.compose.ui.design.xdRound
 
 private tailrec fun Context.findActivity(): Activity? = when (this) {
     is Activity -> this
@@ -122,9 +123,10 @@ fun PhoneControllerForm(
         subtitle = stringResource(R.string.xd_pc_sub),
         onBack = onBack,
         headIcon = XdIcons.phone,
+        side = { XdNote(stringResource(R.string.xd_pc_intro), tone = NoteTone.INFO, icon = XdIcons.info) },
     ) {
+        val c = Xd.colors
         Column(Modifier.widthIn(max = 680.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            XdNote(stringResource(R.string.xd_pc_intro), tone = NoteTone.INFO, icon = XdIcons.info)
             XdCard(Modifier.fillMaxWidth()) {
                 val context = LocalContext.current
                 var btPermGranted by remember { mutableStateOf(CompanionBluetooth.hasConnectPermission(context)) }
@@ -218,7 +220,7 @@ private fun Field(label: String, content: @Composable () -> Unit) {
 private fun Input(value: String, onValue: (String) -> Unit, placeholder: String, enabled: Boolean, type: KeyboardType, mono: Boolean, big: Boolean = false) {
     val c = Xd.colors
     var focused by remember { mutableStateOf(false) }
-    val shape = RoundedCornerShape(12.dp)
+    val shape = xdRound(12.dp)
     val style = when {
         big -> XdText.mono.copy(fontSize = 26.sp, letterSpacing = 0.3.em)
         mono -> XdText.mono.copy(fontSize = 15.sp)
@@ -296,7 +298,7 @@ fun PhonePadView(playing: State.Playing, controls: List<OnScreenControl>, opacit
                 .padding(start = 16.dp, end = 6.dp, top = 5.dp, bottom = 5.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text("P${playing.slot + 1}", style = XdText.monoNum.copy(fontSize = 14.sp), color = c.acc)
+            Text("P${playing.slot + 1}", style = XdText.monoNum.copy(fontSize = 14.sp), color = c.accText)
             playing.latencyMs?.let { Text("$it ms", style = XdText.mono.copy(fontSize = 12.5.sp), color = c.fg2) }
             XdButton(stringResource(R.string.pc_leave), onLeave, kind = XdButtonKind.SECONDARY, size = XdButtonSize.SM, icon = XdIcons.exit)
         }

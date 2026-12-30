@@ -113,6 +113,25 @@ int main(int argc, char** argv) {
   {
     pcf::Store(main, a).Save(blob_a.data(), blob_a.size(), log);
     CHECK(pcf::Load(main, a, 1024).status == pcf::LoadStatus::kTooLarge);
+    pcf::Store capped_store(main, a, 1024);
+    CHECK(capped_store.max_bytes() == 1024);
+    CHECK(capped_store.LoadForCreate(log).empty());
+    CHECK(log.find("too large") != std::string::npos);
+  }
+
+  // Store::Save rejects blobs larger than max_bytes_ BEFORE moving main_foreign_
+  // or touching the existing file on disk.
+  {
+    CHECK(pcf::Store(main, a).Save(blob_a.data(), blob_a.size(), log));
+    const auto before = ReadAll(main);
+    pcf::Store store_b(main, b, 1024);
+    CHECK(store_b.max_bytes() == 1024);
+    CHECK(store_b.LoadForCreate(log).empty());  // marks main_foreign_ = true
+    CHECK(blob_b.size() > 1024);
+    CHECK(!store_b.Save(blob_b.data(), blob_b.size(), log));
+    CHECK(log == "blob exceeds max_bytes limit; skipped");
+    CHECK(ReadAll(main) == before);
+    CHECK(!fs::exists(pcf::ArchivePath(main, a)));
   }
 
   // Switching drivers keeps each driver's cache: B archives A's file, A gets it back.
