@@ -3839,6 +3839,7 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
             claimPlayer(event.deviceId)
             noteControllerUse(event)
         }
+        if (isControllerEvent(event) && handleExitCombo(event)) return true
         // U10: a controller types on the grid; the focused text field must not eat its D-pad.
         if (keyboardRequestState.value != null && !editorOpen.value && !keymapOpen.value && isControllerEvent(event)) {
             return when (event.action) {
@@ -4574,6 +4575,34 @@ class EmulatorHostActivity : ComponentActivity(), SurfaceHolder.Callback {
         if (menuState.value.logPicker) menuState.value = menuState.value.closeLogs()
         else if (menuState.value.confirmingQuit) menuState.value = menuState.value.cancelQuit()
         else closeMenuAndResume()
+    }
+
+    private val exitComboHeld = mutableMapOf<Int, Int>()
+    private var exitComboPad: Int? = null
+
+    // Select+Start held together on one pad closes the game and goes back to the frontend that
+    // launched it (ES-DE), the same exit in every emulator of the console. It leaves once both are
+    // released: a Start still held would repeat in the frontend and open its menu
+    private fun handleExitCombo(event: KeyEvent): Boolean {
+        val bit = when (event.keyCode) {
+            KeyEvent.KEYCODE_BUTTON_SELECT -> 1
+            KeyEvent.KEYCODE_BUTTON_START -> 2
+            else -> return false
+        }
+        val held = exitComboHeld[event.deviceId] ?: 0
+        if (event.action == KeyEvent.ACTION_UP) {
+            exitComboHeld[event.deviceId] = held and bit.inv()
+            if (exitComboPad != event.deviceId || (held and bit.inv()) != 0) return false
+            exitComboPad = null
+            Log.i(TAG, "Select+Start: leaving the game")
+            chooseMenuQuit(true)
+            return true
+        }
+        if (event.action != KeyEvent.ACTION_DOWN || event.repeatCount != 0) return false
+        exitComboHeld[event.deviceId] = held or bit
+        if ((held or bit) != 3 || isFinishing) return false
+        exitComboPad = event.deviceId
+        return true
     }
 
     private fun chooseMenuQuit(quit: Boolean) {
